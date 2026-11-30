@@ -71,7 +71,7 @@ from rich.text import Text
 # Constants
 # ---------------------------------------------------------------------------
 
-VERSION = "0.8.0"
+VERSION = "0.9.2"
 
 # Bumped whenever the answer extraction / scoring rules change in a way that can
 # move a pass/fail verdict. Recorded in result metadata so old and new reports
@@ -5053,9 +5053,11 @@ def generate_padding_text(target_tokens: int) -> str:
     return " ".join(lines)
 
 
-def calibration_template_id() -> str:
+def calibration_template_id(prompt_style: str = "single") -> str:
     payload = json.dumps(
         {
+            "calibration_model": "affine_v2",
+            "prompt_style": prompt_style,
             "chars_per_token_default": CHARS_PER_TOKEN,
             "padding_sentences": PADDING_SENTENCES,
             "generation_prompt": GENERATION_PROMPT,
@@ -7526,6 +7528,7 @@ def collect_startup_diagnostics(args, base_url: str) -> dict:
             "skip_prefill": getattr(args, "skip_prefill", False),
             "prefill_contexts": getattr(args, "prefill_contexts", ""),
             "prefill_metric": getattr(args, "prefill_metric", ""),
+            "prompt_style": getattr(args, "prompt_style", "single"),
             "mixed_prefill_contexts": getattr(args, "mixed_prefill_contexts", ""),
             "mixed_only": getattr(args, "mixed_only", False),
             "dcp_size": getattr(args, "dcp_size", 0),
@@ -7590,25 +7593,30 @@ def start_hardware_monitor(state: TUIState, interval: float) -> None:
     thread.start()
 
 
-def build_messages(context_tokens: int, context_text: str) -> list:
-    messages = []
+def build_messages(
+    context_tokens: int,
+    context_text: str,
+    prompt_style: str = "single",
+) -> list:
     if context_tokens > 0 and context_text:
-        messages.append({
-            "role": "user",
-            "content": (
-                "Below is a large reference document. Read it carefully, "
-                "then answer the question that follows.\n\n"
-                "--- BEGIN REFERENCE DOCUMENT ---\n"
-                f"{context_text}\n"
-                "--- END REFERENCE DOCUMENT ---"
-            )
-        })
-        messages.append({
-            "role": "assistant",
-            "content": "I have read the entire reference document. Please ask your question."
-        })
-    messages.append({"role": "user", "content": GENERATION_PROMPT})
-    return messages
+        doc_block = (
+            "Below is a large reference document. Read it carefully, "
+            "then answer the question that follows.\n\n"
+            "--- BEGIN REFERENCE DOCUMENT ---\n"
+            f"{context_text}\n"
+            "--- END REFERENCE DOCUMENT ---"
+        )
+        if prompt_style == "multi":
+            return [
+                {"role": "user", "content": doc_block},
+                {
+                    "role": "assistant",
+                    "content": "I have read the entire reference document. Please ask your question.",
+                },
+                {"role": "user", "content": GENERATION_PROMPT},
+            ]
+        return [{"role": "user", "content": f"{doc_block}\n\n{GENERATION_PROMPT}"}]
+    return [{"role": "user", "content": GENERATION_PROMPT}]
 
 
 def build_user_prompt_messages(prompt: str, system_prompt: str = "") -> list:
@@ -9097,6 +9105,19 @@ def render_live_stats_panel(state: TUIState) -> Panel:
     )
 
 
+def has_live_server_prefill(state: TUIState) -> bool:
+    return any(
+        isinstance(pr, dict)
+        and pr.get("server_tok_per_sec", 0) > 0
+        and pr.get("server_samples", 0) > 0
+        for pr in state.prefill_results.values()
+    )
+
+
+def live_prefill_panel_width(state: TUIState) -> int:
+    return 40 if has_live_server_prefill(state) else 31
+
+
 def render_compact_prefill_panel(state: TUIState, limit: int = 3) -> Panel:
     lines = []
     for ctx in state.prefill_contexts[:limit]:
@@ -9106,7 +9127,11 @@ def render_compact_prefill_panel(state: TUIState, limit: int = 3) -> Panel:
             if pr.get("skipped"):
                 value = "skip"
             else:
-                value = f"{pr.get('tok_per_sec', 0):,.0f} tok/s"
+                srv = pr.get("server_tok_per_sec", 0)
+                if srv > 0 and pr.get("server_samples", 0) > 0:
+                    value = f"{pr.get('tok_per_sec', 0):,.0f} [dim](gpu {srv:,.0f})[/dim]"
+                else:
+                    value = f"{pr.get('tok_per_sec', 0):,.0f} tok/s"
         else:
             value = "..."
         lines.append(f"[{PHOSPHOR_SOFT}]{label:>4}[/{PHOSPHOR_SOFT}]  {value}")
@@ -9131,7 +9156,7 @@ def live_decode_panel_width(state: TUIState, prefill_visible: bool, detail_mode:
         col_width = max(col_width, len("ERROR: loop"))
     desired = 20 + len(state.concurrency_levels) * (col_width + 1)
     min_width = 32
-    prefill_width = 31 if prefill_visible and mode == "wide" else 0
+    prefill_width = live_prefill_panel_width(state) if prefill_visible and mode == "wide" else 0
     event_min_width = 18 if mode != "narrow" else 0
     available = terminal_width - prefill_width - event_min_width
     if available <= 0:
@@ -9175,7 +9200,7 @@ def live_decode_detail_mode(
     # detailed decode matrix if prefill is stacked/compact instead of side-by-side.
     inline_col_width = live_decode_column_width(mode, detail_mode="inline")
     stacked_col_width = live_decode_column_width(mode, detail_mode="stacked")
-    prefill_width = 31 if prefill_visible and mode == "wide" else 0
+    prefill_width = live_prefill_panel_width(state) if prefill_visible and mode == "wide" else 0
     event_min_width = 18
     available_width = term_width - prefill_width - event_min_width
     results_height = max(8, term_height - middle_size - 6)
@@ -9636,8 +9661,67 @@ def apply_spec_normalization(
         cell.accept_norm_ref_len = _accept_len_ref
 
 
+def extract_kv_utilization(metrics: dict, engine: str) -> float:
+    """Return KV cache occupancy fraction in [0.0, 1.0]."""
+    if engine == ENGINE_FLARE:
+        total = extract_metric(metrics, "flare_total_kv_pages")
+        if total > 0:
+            free = extract_metric(metrics, "flare_free_kv_pages")
+            return max(0.0, min(1.0, (total - free) / total))
+        return 0.0
+    return extract_metric(metrics, metric_name(engine, "utilization"))
+
+
+def has_prefill_server_metrics(metrics: dict, engine: str) -> bool:
+    """Return True when Prometheus exposes the counters needed for prefill validation."""
+    if not metrics:
+        return False
+    if engine == ENGINE_FLARE:
+        return (
+            has_metric(metrics, "flare_prefill_tokens_total")
+            and has_metric(metrics, "flare_replay_gpu_nanoseconds_total")
+        )
+    label_filter = 'stage="prefill_forward"' if engine == ENGINE_SGLANG else ""
+    return (
+        (
+            has_metric(metrics, metric_name(engine, "prefill_kv_computed_tokens"))
+            or has_metric(
+                metrics,
+                metric_name(engine, "prompt_tokens_by_source"),
+                'source="local_compute"',
+            )
+            or has_metric(metrics, metric_name(engine, "prompt_tokens_total"))
+        )
+        and has_metric(metrics, metric_name(engine, "prefill_time_sum"), label_filter)
+    )
+
+
 def prefill_counter_snapshot(metrics: dict, engine: str) -> dict:
     """Return counters needed for exact server-side prefill measurement."""
+    if engine == ENGINE_FLARE:
+        return {
+            "prompt_tokens_total": sum_metric(metrics, "flare_prefill_tokens_total"),
+            "prompt_tokens_local_compute": sum_metric(metrics, "flare_prefill_tokens_total"),
+            "prompt_tokens_cached": (
+                sum_metric(metrics, "flare_cache_reused_tokens_total")
+                + sum_metric(metrics, "flare_host_cache_reused_tokens_total")
+            ),
+            "prefill_kv_computed_tokens": 0.0,
+            "request_success_total": sum_metric(metrics, "flare_requests_completed_total"),
+            "prefill_count": sum_metric(
+                metrics, "flare_graph_launches_total", 'kind="prefill"'
+            ),
+            "prefill_sum": 0.0,
+            "replay_gpu_ns": sum_metric(metrics, "flare_replay_gpu_nanoseconds_total"),
+            "spec_gpu_ns": sum_metric(metrics, "flare_speculative_gpu_nanoseconds_total"),
+            "snapshot_launches": sum_metric(
+                metrics, "flare_graph_launches_total", 'kind="snapshot"'
+            ),
+            "message_checkpoints": sum_metric(metrics, "flare_message_checkpoints_total"),
+            "readiness_wait_ns": sum_metric(
+                metrics, "flare_replay_readiness_wait_nanoseconds_total"
+            ),
+        }
     label_filter = 'stage="prefill_forward"' if engine == ENGINE_SGLANG else ""
     by_source_name = metric_name(engine, "prompt_tokens_by_source")
     return {
@@ -9655,6 +9739,93 @@ def prefill_counter_snapshot(metrics: dict, engine: str) -> dict:
         "prefill_count": sum_metric(metrics, metric_name(engine, "prefill_time_count"), label_filter),
         "prefill_sum": sum_metric(metrics, metric_name(engine, "prefill_time_sum"), label_filter),
     }
+
+
+def evaluate_prefill_server_delta(
+    delta: dict,
+    engine: str,
+    usage_prompt_tokens: int | None,
+    *,
+    single_request_only: bool = False,
+) -> dict:
+    """Validate and compute server-side prefill throughput from counter deltas."""
+    request_prompt_tokens = int(round(delta.get("prompt_tokens_total", 0.0)))
+    kv_computed_tokens = int(round(delta.get("prefill_kv_computed_tokens", 0.0)))
+    local_compute_tokens = int(round(delta.get("prompt_tokens_local_compute", 0.0)))
+    cached_tokens = int(round(delta.get("prompt_tokens_cached", 0.0)))
+    server_token_source = "request_total"
+    prompt_tokens = request_prompt_tokens
+    prefill_count = delta.get("prefill_count", 0.0)
+    request_success = delta.get("request_success_total", 0.0)
+    extra = {}
+
+    if engine == ENGINE_FLARE:
+        prompt_tokens = int(round(delta.get("prompt_tokens_local_compute", 0.0)))
+        request_prompt_tokens = prompt_tokens + max(0, cached_tokens)
+        server_token_source = "flare_gpu_prefill"
+        replay_ns = max(0.0, delta.get("replay_gpu_ns", 0.0))
+        spec_ns = max(0.0, delta.get("spec_gpu_ns", 0.0))
+        prefill_seconds = max(0.0, (replay_ns - spec_ns) / 1e9)
+        req_ok = (0.5 <= request_success <= 1.5) if single_request_only else (request_success >= 0.5)
+        valid = (
+            prefill_count >= 0.5
+            and req_ok
+            and prompt_tokens > 0
+            and prefill_seconds > 0
+        )
+        if usage_prompt_tokens is not None and request_prompt_tokens > 0:
+            # Cold computed + prefix-reused tokens should match the single request's
+            # prompt token count (allowing ±4 tokens for BOS/template rounding).
+            valid = valid and abs(request_prompt_tokens - usage_prompt_tokens) <= 4
+        extra = {
+            "server_prefill_chunks": int(round(prefill_count)),
+            "server_snapshot_launches": int(round(delta.get("snapshot_launches", 0.0))),
+            "server_message_checkpoints": int(round(delta.get("message_checkpoints", 0.0))),
+            "server_readiness_wait_ms": round(
+                max(0.0, delta.get("readiness_wait_ns", 0.0)) / 1e6, 3
+            ),
+        }
+    else:
+        if engine == ENGINE_VLLM and kv_computed_tokens > 0:
+            prompt_tokens = kv_computed_tokens
+            server_token_source = "kv_computed"
+        elif engine == ENGINE_VLLM and local_compute_tokens > 0:
+            prompt_tokens = local_compute_tokens
+            server_token_source = "local_compute"
+        prefill_seconds = delta.get("prefill_sum", 0.0)
+        if single_request_only:
+            count_ok = 0.5 <= prefill_count <= 1.5 and 0.5 <= request_success <= 1.5
+        else:
+            count_ok = prefill_count >= 0.5 and request_success >= 0.5
+        valid = count_ok and prompt_tokens > 0 and prefill_seconds > 0
+        if (
+            usage_prompt_tokens is not None
+            and prompt_tokens > 0
+            and server_token_source == "request_total"
+        ):
+            valid = valid and abs(prompt_tokens - usage_prompt_tokens) <= 1
+
+    result = {
+        "server_valid": bool(valid),
+        "server_prompt_tokens": prompt_tokens,
+        "server_request_prompt_tokens": request_prompt_tokens,
+        "server_cached_tokens": cached_tokens,
+        "server_token_source": server_token_source,
+        "server_prefill_time": prefill_seconds,
+        "server_tok_per_sec": (prompt_tokens / prefill_seconds) if valid else 0.0,
+        "server_prefill_count": prefill_count,
+        "server_request_success": request_success,
+        "server_invalid_reason": "",
+        **extra,
+    }
+    if not valid:
+        result["server_invalid_reason"] = (
+            f"prefill_count={prefill_count}, request_success={request_success}, "
+            f"prompt_tokens={prompt_tokens}, token_source={server_token_source}, "
+            f"request_prompt_tokens={request_prompt_tokens}, "
+            f"cached_tokens={cached_tokens}, prefill_seconds={prefill_seconds:.6f}"
+        )
+    return result
 
 
 def counter_delta(after: dict, before: dict) -> dict:
@@ -9685,10 +9856,25 @@ async def wait_server_idle(
         last_metrics = await scrape_metrics(client, base_url)
         running = extract_metric(last_metrics, metric_name(engine, "running_reqs"))
         waiting = extract_metric(last_metrics, metric_name(engine, "queue_reqs"))
+        retiring = (
+            extract_metric(last_metrics, "flare_retiring_request_slots")
+            if engine == ENGINE_FLARE
+            else 0.0
+        )
+        inflight = (
+            extract_metric(last_metrics, "flare_http_inflight_requests")
+            if engine == ENGINE_FLARE
+            else 0.0
+        )
+        frontend_active = (
+            extract_metric(last_metrics, "flare_frontend_active_workers")
+            if engine == ENGINE_FLARE
+            else 0.0
+        )
         if state is not None:
             state.srv_running_reqs = int(running)
             state.srv_queue_reqs = int(waiting)
-            state.srv_utilization = extract_metric(last_metrics, metric_name(engine, "utilization"))
+            state.srv_utilization = extract_kv_utilization(last_metrics, engine)
             state.srv_gen_throughput = extract_metric(last_metrics, metric_name(engine, "gen_throughput"))
             state.srv_spec_accept_rate = extract_metric(last_metrics, metric_name(engine, "spec_accept_rate"))
             state.srv_spec_accept_length = extract_metric(last_metrics, metric_name(engine, "spec_accept_length"))
@@ -9696,14 +9882,14 @@ async def wait_server_idle(
                 state.prefill_status = status
             if live is not None:
                 live.update(build_display(state))
-        if running == 0 and waiting == 0:
+        if running == 0 and waiting == 0 and retiring == 0 and inflight == 0 and frontend_active == 0:
             if stable_since is None:
                 stable_since = time.monotonic()
             elif time.monotonic() - stable_since >= stable_seconds:
                 return last_metrics
         else:
             stable_since = None
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.05 if stable_seconds < 0.5 else 0.2)
     return last_metrics
 
 
@@ -9723,7 +9909,7 @@ async def wait_prefill_task_with_live(
             metrics = await scrape_metrics(client, base_url)
             state.srv_running_reqs = int(extract_metric(metrics, metric_name(engine, "running_reqs")))
             state.srv_queue_reqs = int(extract_metric(metrics, metric_name(engine, "queue_reqs")))
-            state.srv_utilization = extract_metric(metrics, metric_name(engine, "utilization"))
+            state.srv_utilization = extract_kv_utilization(metrics, engine)
             state.srv_gen_throughput = extract_metric(metrics, metric_name(engine, "gen_throughput"))
             state.srv_spec_accept_rate = extract_metric(metrics, metric_name(engine, "spec_accept_rate"))
             state.srv_spec_accept_length = extract_metric(metrics, metric_name(engine, "spec_accept_length"))
@@ -10546,8 +10732,10 @@ async def run_one_cell(
     temperature: Optional[float] = None,
     forced_token_id: Optional[int] = None,
     loop_detection: bool = True,
+    prompt_style: str = "single",
+    prefill_metric: str = "auto",
 ) -> CellResult:
-    messages = build_messages(context_tokens, context_text)
+    messages = build_messages(context_tokens, context_text, prompt_style=prompt_style)
     stream_options = {"include_usage": True}
     if request_count <= 0:
         # Duration-based Sustained Decode needs cumulative usage on every
@@ -10745,37 +10933,16 @@ async def run_one_cell(
         }
         collect_server_validation = False
         before_prefill_counters = {}
-        if should_record_prefill and state.metrics_available:
-            label_filter = 'stage="prefill_forward"' if engine == ENGINE_SGLANG else ""
+        if should_record_prefill and state.metrics_available and prefill_metric in ("auto", "prometheus"):
             try:
                 probe_metrics = await scrape_metrics(client, base_url)
-                collect_server_validation = (
-                    (
-                        has_metric(
-                            probe_metrics,
-                            metric_name(engine, "prefill_kv_computed_tokens"),
-                        )
-                        or has_metric(
-                            probe_metrics,
-                            metric_name(engine, "prompt_tokens_by_source"),
-                            'source="local_compute"',
-                        )
-                        or has_metric(
-                            probe_metrics,
-                            metric_name(engine, "prompt_tokens_total"),
-                        )
-                    )
-                    and has_metric(
-                        probe_metrics,
-                        metric_name(engine, "prefill_time_sum"),
-                        label_filter,
-                    )
-                )
+                collect_server_validation = has_prefill_server_metrics(probe_metrics, engine)
                 if collect_server_validation:
                     before_metrics = await wait_server_idle(
                         client,
                         base_url,
                         engine,
+                        stable_seconds=0.2 if engine == ENGINE_FLARE else 1.0,
                         state=state,
                         live=live,
                         status="waiting for server idle before integrated prefill scout",
@@ -10850,58 +11017,28 @@ async def run_one_cell(
                         client,
                         base_url,
                         engine,
+                        stable_seconds=0.2 if engine == ENGINE_FLARE else 1.0,
                         state=state,
                         live=live,
                         status="waiting for server idle after integrated prefill scout",
                     )
                     after = prefill_counter_snapshot(after_metrics, engine)
                     d = counter_delta(after, before_prefill_counters)
-                    request_prompt_tokens = int(round(d.get("prompt_tokens_total", 0.0)))
-                    kv_computed_tokens = int(round(d.get("prefill_kv_computed_tokens", 0.0)))
-                    local_compute_tokens = int(round(d.get("prompt_tokens_local_compute", 0.0)))
-                    cached_tokens = int(round(d.get("prompt_tokens_cached", 0.0)))
-                    server_token_source = "request_total"
-                    server_prompt_tokens = request_prompt_tokens
-                    if engine == ENGINE_VLLM and kv_computed_tokens > 0:
-                        server_prompt_tokens = kv_computed_tokens
-                        server_token_source = "kv_computed"
-                    elif engine == ENGINE_VLLM and local_compute_tokens > 0:
-                        server_prompt_tokens = local_compute_tokens
-                        server_token_source = "local_compute"
-                    prefill_seconds = d.get("prefill_sum", 0.0)
-                    prefill_count = d.get("prefill_count", 0.0)
-                    request_success = d.get("request_success_total", 0.0)
-                    valid = (
-                        0.5 <= prefill_count <= 1.5
-                        and 0.5 <= request_success <= 1.5
-                        and server_prompt_tokens > 0
-                        and prefill_seconds > 0
+                    evaluated = evaluate_prefill_server_delta(
+                        d,
+                        engine,
+                        scout_prompt_tokens,
+                        single_request_only=True,
                     )
-                    if (
-                        scout_prompt_tokens is not None
-                        and server_prompt_tokens > 0
-                        and server_token_source == "request_total"
-                    ):
-                        valid = valid and abs(server_prompt_tokens - scout_prompt_tokens) <= 1
-                    if valid:
+                    if evaluated["server_valid"]:
                         server_validation.update({
-                            "server_tok_per_sec": server_prompt_tokens / prefill_seconds,
-                            "server_prefill_time": prefill_seconds,
-                            "server_prompt_tokens": server_prompt_tokens,
+                            **evaluated,
                             "server_samples": 1,
-                            "server_method": f"prometheus:{server_token_source}",
+                            "server_method": f"prometheus:{evaluated['server_token_source']}",
                             "server_invalid_reason": "",
                         })
                     else:
-                        server_validation["server_invalid_reason"] = (
-                            f"prefill_count={prefill_count}, "
-                            f"request_success={request_success}, "
-                            f"prompt_tokens={server_prompt_tokens}, "
-                            f"token_source={server_token_source}, "
-                            f"request_prompt_tokens={request_prompt_tokens}, "
-                            f"cached_tokens={cached_tokens}, "
-                            f"prefill_seconds={prefill_seconds:.6f}"
-                        )
+                        server_validation["server_invalid_reason"] = evaluated["server_invalid_reason"]
                 except Exception as exc:
                     server_validation["server_invalid_reason"] = (
                         f"Prometheus prefill validation unavailable after scout: "
@@ -10912,6 +11049,7 @@ async def run_one_cell(
                 "ttft": scout_ttft,
                 "prefill_time": scout_ttft,
                 "tok_per_sec": tok_per_sec,
+                "client_tok_per_sec": tok_per_sec,
                 "prompt_tokens": prompt_tokens,
                 "samples": 1,
                 **server_validation,
@@ -11112,7 +11250,7 @@ async def run_one_cell(
                 if state.metrics_available:
                     state.srv_running_reqs = int(extract_metric(metrics, metric_name(engine, "running_reqs")))
                     state.srv_queue_reqs = int(extract_metric(metrics, metric_name(engine, "queue_reqs")))
-                    state.srv_utilization = extract_metric(metrics, metric_name(engine, "utilization"))
+                    state.srv_utilization = extract_kv_utilization(metrics, engine)
                 if engine == ENGINE_SGLANG:
                     state.srv_spec_accept_rate = extract_metric(metrics, metric_name(engine, "spec_accept_rate"))
                     state.srv_spec_accept_length = extract_metric(metrics, metric_name(engine, "spec_accept_length"))
@@ -11308,7 +11446,7 @@ async def run_one_cell(
             num_completed=len(completed_samples),
             num_errors=num_errors,
             server_gen_throughput=server_gen_throughput,
-            server_utilization=extract_metric(metrics, metric_name(engine, "utilization")),
+            server_utilization=extract_kv_utilization(metrics, engine),
             server_spec_accept_rate=state.srv_spec_accept_rate,
             server_spec_accept_length=state.srv_spec_accept_length,
             avg_running_reqs=round(avg_running, 1),
@@ -11458,7 +11596,7 @@ async def run_one_cell(
             if state.metrics_available:
                 state.srv_running_reqs = int(extract_metric(metrics, metric_name(engine, "running_reqs")))
                 state.srv_queue_reqs = int(extract_metric(metrics, metric_name(engine, "queue_reqs")))
-                state.srv_utilization = extract_metric(metrics, metric_name(engine, "utilization"))
+                state.srv_utilization = extract_kv_utilization(metrics, engine)
             if engine == ENGINE_SGLANG:
                 state.srv_spec_accept_rate = extract_metric(metrics, metric_name(engine, "spec_accept_rate"))
                 state.srv_spec_accept_length = extract_metric(metrics, metric_name(engine, "spec_accept_length"))
@@ -11899,7 +12037,7 @@ async def run_one_cell(
         num_completed=len(successful),
         num_errors=len(stream_results) - len(successful),
         server_gen_throughput=server_gen_throughput,
-        server_utilization=extract_metric(metrics, metric_name(engine, "utilization")),
+        server_utilization=extract_kv_utilization(metrics, engine),
         server_spec_accept_rate=state.srv_spec_accept_rate,
         server_spec_accept_length=state.srv_spec_accept_length,
         avg_running_reqs=round(avg_running, 1),
@@ -12351,24 +12489,43 @@ def build_display(state: TUIState) -> Layout:
             expand=False,
             pad_edge=False,
         )
+        show_srv_col = has_live_server_prefill(state)
         prefill_table.add_column("ctx", style=f"bold {PHOSPHOR_SOFT}")
         prefill_table.add_column("TTFT", justify="right")
         prefill_table.add_column("tok/s", justify="right")
+        if show_srv_col:
+            prefill_table.add_column("srv", justify="right")
         prefill_table.add_column("N", justify="right")
         for ctx in state.prefill_contexts:
             if ctx in state.prefill_results:
                 pr = state.prefill_results[ctx]
                 if pr.get("skipped"):
-                    prefill_table.add_row(format_context(ctx), f"[{PHOSPHOR_WARN}]skip[/{PHOSPHOR_WARN}]", "", "")
+                    row_vals = [format_context(ctx), f"[{PHOSPHOR_WARN}]skip[/{PHOSPHOR_WARN}]", ""]
+                    if show_srv_col:
+                        row_vals.append("")
+                    row_vals.append("")
+                    prefill_table.add_row(*row_vals)
                 else:
-                    prefill_table.add_row(
+                    row_vals = [
                         format_context(ctx),
                         f"{pr['ttft']:.2f}s",
                         f"[bold {PHOSPHOR}]{pr['tok_per_sec']:,.0f}[/bold {PHOSPHOR}]",
-                        str(pr.get('samples', '')),
-                    )
+                    ]
+                    if show_srv_col:
+                        srv = pr.get("server_tok_per_sec", 0)
+                        row_vals.append(
+                            f"[{PHOSPHOR_SOFT}]{srv:,.0f}[/{PHOSPHOR_SOFT}]"
+                            if srv > 0 and pr.get("server_samples", 0) > 0
+                            else "[dim]—[/dim]"
+                        )
+                    row_vals.append(str(pr.get('samples', '')))
+                    prefill_table.add_row(*row_vals)
             else:
-                prefill_table.add_row(format_context(ctx), "[dim]...[/dim]", "[dim]...[/dim]", "")
+                row_vals = [format_context(ctx), "[dim]...[/dim]", "[dim]...[/dim]"]
+                if show_srv_col:
+                    row_vals.append("[dim]...[/dim]")
+                row_vals.append("")
+                prefill_table.add_row(*row_vals)
 
         decode_width = live_decode_panel_width(state, prefill_visible=True, detail_mode=detail_mode)
         results_layout = Layout()
@@ -12400,7 +12557,7 @@ def build_display(state: TUIState) -> Layout:
             else:
                 side.update(render_events_panel(state, limit=full_event_limit))
             results_layout.split_row(
-                Layout(prefill_panel, size=31),
+                Layout(prefill_panel, size=live_prefill_panel_width(state)),
                 Layout(decode_panel, size=decode_width),
                 Layout(side, ratio=1, minimum_size=18),
             )
@@ -12425,7 +12582,7 @@ def build_display(state: TUIState) -> Layout:
             bottom_size = 10 if results_height >= 22 else (8 if results_height >= 18 else 5)
             bottom = Layout()
             bottom.split_row(
-                Layout(render_compact_prefill_panel(state), size=31),
+                Layout(render_compact_prefill_panel(state), size=live_prefill_panel_width(state)),
                 Layout(render_events_panel(state, limit=max(4, bottom_size - 2)), ratio=1),
             )
             results_layout.split_column(
@@ -15819,10 +15976,39 @@ async def run_benchmark(args):
             if len(base_text) < min_chars:
                 base_text = generate_padding_text(max(int(min_chars / CHARS_PER_TOKEN) + 1024, max_ctx * 3))
 
+        prompt_style = getattr(args, "prompt_style", "single")
+        count_tokens_supported = engine == ENGINE_FLARE
+
+        async def count_tokens_anthropic(client: httpx.AsyncClient, ctx: int, text: str) -> int:
+            resp = await client.post(
+                f"{base_url}/v1/messages/count_tokens",
+                headers={"anthropic-version": "2023-06-01"},
+                json={
+                    "model": args.model,
+                    "messages": build_messages(ctx, text, prompt_style=prompt_style),
+                },
+                timeout=httpx.Timeout(120.0, connect=30.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            count = int(data.get("input_tokens", 0))
+            if count <= 0:
+                raise ValueError(f"/v1/messages/count_tokens returned invalid count: {data}")
+            return count
+
         async def tokenize_context_text(client: httpx.AsyncClient, ctx: int, text: str) -> int:
+            nonlocal count_tokens_supported
+            if count_tokens_supported:
+                try:
+                    return await count_tokens_anthropic(client, ctx, text)
+                except Exception:
+                    count_tokens_supported = False
             resp = await client.post(
                 f"{base_url}/tokenize",
-                json={"model": args.model, "messages": build_messages(ctx, text)},
+                json={
+                    "model": args.model,
+                    "messages": build_messages(ctx, text, prompt_style=prompt_style),
+                },
                 timeout=httpx.Timeout(120.0, connect=30.0),
             )
             resp.raise_for_status()
@@ -15831,6 +16017,27 @@ async def run_benchmark(args):
             if count <= 0:
                 raise ValueError(f"/tokenize returned invalid count: {data}")
             return count
+
+        async def probe_prompt_tokens(client: httpx.AsyncClient, ctx: int, text: str) -> int:
+            nonlocal count_tokens_supported
+            if count_tokens_supported:
+                try:
+                    return await count_tokens_anthropic(client, ctx, text)
+                except Exception:
+                    count_tokens_supported = False
+            msgs = build_messages(ctx, text, prompt_style=prompt_style)
+            payload = {
+                "model": args.model, "messages": msgs,
+                "stream": False, "max_tokens": 1,
+            }
+            resp = await client.post(
+                f"{base_url}/v1/chat/completions",
+                json=payload,
+                timeout=httpx.Timeout(120.0, connect=30.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return int(data.get("usage", {}).get("prompt_tokens", 0))
 
         async def build_exact_context_text(client: httpx.AsyncClient, ctx: int) -> tuple[str, int]:
             prefix = f"[BENCH_{run_id}_CTX_{ctx}] "
@@ -15917,24 +16124,32 @@ async def run_benchmark(args):
             remember_startup(f"token targeting: estimate from {args.calibration_context}")
 
         if not context_cache:
-            # Calibrate once, measure actual prompt_tokens, derive chars/token,
-            # then extrapolate all requested context sizes.
+            # Calibrate with a two-point affine fit (wrapper_tokens + body_chars / body_cpt)
+            # so long contexts do not systematically undershoot due to chat-template overhead.
             calibrated_cpt = CHARS_PER_TOKEN
-            template_id = calibration_template_id()
+            calibrated_wrapper_tokens = 0.0
+            template_id = calibration_template_id(prompt_style=prompt_style)
             cache_key = f"{engine}:{args.model}:{template_id}"
             cache = {}
             cached = None
             if args.token_targeting == "estimate" and not args.no_calibration_cache:
                 cache = load_calibration_cache(args.calibration_cache)
                 cached = cache.get(cache_key)
-                if cached and cached.get("chars_per_token", 0) > 0:
+                if (
+                    cached
+                    and cached.get("chars_per_token", 0) > 0
+                    and "wrapper_tokens" in cached
+                ):
                     calibrated_cpt = float(cached["chars_per_token"])
+                    calibrated_wrapper_tokens = max(0.0, float(cached.get("wrapper_tokens", 0.0)))
                     console.print(
-                        f"  Calibrated: {calibrated_cpt:.2f} chars/token "
+                        f"  Calibrated: {calibrated_cpt:.2f} chars/token, "
+                        f"wrapper={calibrated_wrapper_tokens:.0f} tok "
                         f"(cached, source={cached.get('source_context', 'unknown')})"
                     )
                     remember_startup(
-                        f"calibrated: {calibrated_cpt:.2f} chars/token "
+                        f"calibrated: {calibrated_cpt:.2f} chars/token, "
+                        f"wrapper={calibrated_wrapper_tokens:.0f} tok "
                         f"(cached, source={cached.get('source_context', 'unknown')})"
                     )
                 else:
@@ -15946,40 +16161,49 @@ async def run_benchmark(args):
                     cal_ctx = max_ctx
                 async with httpx.AsyncClient(headers=auth_headers) as cal_client:
                     prefix = f"[BENCH_{run_id}_CAL] "
+                    small_text = f"[BENCH_{run_id}_CAL0] "
+                    actual_small = 0
+                    try:
+                        actual_small = await probe_prompt_tokens(cal_client, cal_ctx, small_text)
+                    except Exception:
+                        actual_small = 0
                     for attempt in range(3):
-                        target_chars = int(cal_ctx * calibrated_cpt)
+                        target_chars = max(
+                            len(prefix) + 64,
+                            int(max(64.0, cal_ctx - calibrated_wrapper_tokens) * calibrated_cpt),
+                        )
+                        ensure_base_chars(max(0, target_chars - len(prefix)))
                         cal_text = (prefix + base_text)[:target_chars]
-                        msgs = build_messages(cal_ctx, cal_text)
-                        payload = {
-                            "model": args.model, "messages": msgs,
-                            "stream": False, "max_tokens": 1,
-                        }
                         try:
-                            resp = await cal_client.post(
-                                f"{base_url}/v1/chat/completions",
-                                json=payload,
-                                timeout=httpx.Timeout(120.0, connect=30.0),
-                            )
-                            resp.raise_for_status()
-                            data = resp.json()
-                            actual = data.get("usage", {}).get("prompt_tokens", 0)
+                            actual = await probe_prompt_tokens(cal_client, cal_ctx, cal_text)
                             if actual > 0:
-                                calibrated_cpt = len(cal_text) / actual
-                                if abs(actual - cal_ctx) / cal_ctx < 0.05:
+                                if actual_small > 0 and actual > actual_small and len(cal_text) > len(small_text):
+                                    calibrated_cpt = (len(cal_text) - len(small_text)) / (actual - actual_small)
+                                    calibrated_wrapper_tokens = max(
+                                        0.0, actual_small - (len(small_text) / calibrated_cpt)
+                                    )
+                                else:
+                                    calibrated_cpt = len(cal_text) / actual
+                                    calibrated_wrapper_tokens = 0.0
+                                if abs(actual - cal_ctx) / cal_ctx < 0.02:
                                     break
                         except Exception:
                             break
                 console.print(
-                    f"  Calibrated: {calibrated_cpt:.2f} chars/token "
+                    f"  Calibrated: {calibrated_cpt:.2f} chars/token, "
+                    f"wrapper={calibrated_wrapper_tokens:.0f} tok "
                     f"(from {format_context(cal_ctx)} probe)"
                 )
                 remember_startup(
-                    f"calibrated: {calibrated_cpt:.2f} chars/token "
+                    f"calibrated: {calibrated_cpt:.2f} chars/token, "
+                    f"wrapper={calibrated_wrapper_tokens:.0f} tok "
                     f"(from {format_context(cal_ctx)} probe)"
                 )
                 if args.token_targeting == "estimate" and not args.no_calibration_cache:
                     cache[cache_key] = {
                         "chars_per_token": calibrated_cpt,
+                        "wrapper_tokens": calibrated_wrapper_tokens,
+                        "prompt_style": prompt_style,
                         "engine": engine,
                         "model": args.model,
                         "source_context": format_context(cal_ctx),
@@ -15988,16 +16212,49 @@ async def run_benchmark(args):
                     }
                     save_calibration_cache(args.calibration_cache, cache)
 
-            # Generate text for each context size using calibrated ratio
-            for ctx in all_ctx_sizes:
-                prefix = f"[BENCH_{run_id}_CTX_{ctx}] "
-                target_chars = int(ctx * calibrated_cpt)
-                ensure_base_chars(max(0, target_chars - len(prefix)))
-                text = (prefix + base_text)[:target_chars]
-                context_cache[ctx] = text
-                est_tokens = int(len(text) / calibrated_cpt)
-                console.print(f"  {format_context(ctx)}: {len(text):,} chars (~{est_tokens:,} tokens)")
-                remember_startup(f"context {format_context(ctx)}: {len(text):,} chars (~{est_tokens:,} tokens)")
+            # Generate text for each context size using affine model; when Flare's
+            # fast CPU-only /v1/messages/count_tokens is available, polish each ctx
+            # in 1-2 quick calls so buckets fill cleanly without padding waste.
+            async with httpx.AsyncClient(headers=auth_headers) as refine_client:
+                for ctx in all_ctx_sizes:
+                    prefix = f"[BENCH_{run_id}_CTX_{ctx}] "
+                    # Aim slightly below ctx (by 4 tokens) so per-sample unique
+                    # suffixes (_R0.._R99, +1..2 tokens) never spill past power-of-2
+                    # chunk boundaries (e.g. 8192 / 16384 / 65536).
+                    target_ctx = max(1, ctx - 4) if ctx >= 1024 else ctx
+                    target_chars = max(
+                        len(prefix),
+                        int(max(0.0, target_ctx - calibrated_wrapper_tokens) * calibrated_cpt),
+                    )
+                    ensure_base_chars(max(0, target_chars - len(prefix)))
+                    text = (prefix + base_text)[:target_chars]
+                    actual_toks = 0
+                    if count_tokens_supported:
+                        for _ in range(4):
+                            try:
+                                actual_toks = await count_tokens_anthropic(refine_client, ctx, text)
+                            except Exception:
+                                count_tokens_supported = False
+                                actual_toks = 0
+                                break
+                            diff = target_ctx - actual_toks
+                            if -2 <= diff <= 2:
+                                break
+                            step = int(round(diff * calibrated_cpt))
+                            if step == 0:
+                                step = 1 if diff > 0 else -1
+                            target_chars = max(len(prefix), target_chars + step)
+                            ensure_base_chars(max(0, target_chars - len(prefix)))
+                            text = (prefix + base_text)[:target_chars]
+                    context_cache[ctx] = text
+                    if actual_toks > 0:
+                        context_actual_tokens[ctx] = actual_toks
+                        console.print(f"  {format_context(ctx)}: {len(text):,} chars ({actual_toks:,} tokens)")
+                        remember_startup(f"context {format_context(ctx)}: {len(text):,} chars ({actual_toks:,} tokens)")
+                    else:
+                        est_tokens = int(round(calibrated_wrapper_tokens + len(text) / calibrated_cpt))
+                        console.print(f"  {format_context(ctx)}: {len(text):,} chars (~{est_tokens:,} tokens)")
+                        remember_startup(f"context {format_context(ctx)}: {len(text):,} chars (~{est_tokens:,} tokens)")
     context_cache[0] = ""
     console.print("[green]Done.[/green]\n")
     remember_startup("startup preparation done")
@@ -16270,32 +16527,33 @@ async def run_benchmark(args):
         live.update(build_display(state))
 
         text = context_cache.get(ctx, "") or generate_padding_text(ctx)
-        msgs = build_messages(ctx, text)
-        request_task = asyncio.create_task(measure_ttft(client, msgs))
-        ttft, usage_prompt_tokens = await wait_prefill_task_with_live(
-            request_task,
-            client,
-            base_url,
-            engine,
-            state,
-            live,
-            "scout-only prefill: waiting for first token",
-        )
-        prompt_tokens = int(usage_prompt_tokens or ctx)
-        tok_per_sec = (prompt_tokens / ttft) if ttft > 0 else 0.0
+        msgs = build_messages(ctx, text, prompt_style=args.prompt_style)
+        sample = await measure_prefill_once(client, ctx, msgs)
+        prompt_tokens = int(sample.get("prompt_tokens") or ctx)
+        ttft = float(sample.get("ttft") or 0.0)
+        tok_per_sec = float(sample.get("tok_per_sec") or 0.0)
+        server_valid = bool(sample.get("server_valid"))
         state.prefill_results[ctx] = {
             "method": "scout_only",
             "ttft": ttft,
-            "prefill_time": ttft,
+            "prefill_time": float(sample.get("prefill_time") or ttft),
             "tok_per_sec": tok_per_sec,
+            "client_tok_per_sec": float(sample.get("client_tok_per_sec") or tok_per_sec),
             "prompt_tokens": prompt_tokens,
             "samples": 1,
-            "server_tok_per_sec": 0.0,
-            "server_prefill_time": 0.0,
-            "server_prompt_tokens": 0,
-            "server_samples": 0,
-            "server_method": "",
-            "server_invalid_reason": "",
+            "server_tok_per_sec": float(sample.get("server_tok_per_sec", 0.0)) if server_valid else 0.0,
+            "server_prefill_time": float(sample.get("server_prefill_time", 0.0)) if server_valid else 0.0,
+            "server_prompt_tokens": int(sample.get("server_prompt_tokens", 0)) if server_valid else 0,
+            "server_request_prompt_tokens": int(sample.get("server_request_prompt_tokens", 0)) if server_valid else 0,
+            "server_cached_tokens": int(sample.get("server_cached_tokens", 0)) if server_valid else 0,
+            "server_token_source": sample.get("server_token_source", "") if server_valid else "",
+            "server_samples": 1 if server_valid else 0,
+            "server_method": f"prometheus:{sample.get('server_token_source', '')}" if server_valid else "",
+            "server_invalid_reason": sample.get("server_invalid_reason", ""),
+            "server_prefill_chunks": int(sample.get("server_prefill_chunks", 0)) if server_valid else 0,
+            "server_snapshot_launches": int(sample.get("server_snapshot_launches", 0)) if server_valid else 0,
+            "server_message_checkpoints": int(sample.get("server_message_checkpoints", 0)) if server_valid else 0,
+            "server_readiness_wait_ms": float(sample.get("server_readiness_wait_ms", 0.0)) if server_valid else 0.0,
         }
         snapshot_partial_prefill(state)
         state.prefill_samples_done = 1
@@ -16315,7 +16573,7 @@ async def run_benchmark(args):
 
         Primary path uses prompt tokens divided by client-observed
         TTFT. When available, server-side Prometheus prefill counters are kept
-        as validation only.
+        as validation (or headline with --prefill-metric=prometheus).
         """
         before_metrics = {}
         before = {}
@@ -16331,31 +16589,17 @@ async def run_benchmark(args):
             "server_request_success": 0.0,
             "server_invalid_reason": "",
         }
-        label_filter = 'stage="prefill_forward"' if engine == ENGINE_SGLANG else ""
         collect_server_validation = state.metrics_available and args.prefill_metric in ("auto", "prometheus")
         if collect_server_validation:
             probe_metrics = await scrape_metrics(client, base_url)
-            collect_server_validation = (
-                (
-                    has_metric(
-                        probe_metrics,
-                        metric_name(engine, "prefill_kv_computed_tokens"),
-                    )
-                    or has_metric(
-                        probe_metrics,
-                        metric_name(engine, "prompt_tokens_by_source"),
-                        'source="local_compute"',
-                    )
-                    or has_metric(probe_metrics, metric_name(engine, "prompt_tokens_total"))
-                )
-                and has_metric(probe_metrics, metric_name(engine, "prefill_time_sum"), label_filter)
-            )
+            collect_server_validation = has_prefill_server_metrics(probe_metrics, engine)
 
         if collect_server_validation:
             before_metrics = await wait_server_idle(
                 client,
                 base_url,
                 engine,
+                stable_seconds=0.2 if engine == ENGINE_FLARE else 1.0,
                 state=state,
                 live=live,
                 status="waiting for server idle before cold prefill sample",
@@ -16380,59 +16624,23 @@ async def run_benchmark(args):
                 client,
                 base_url,
                 engine,
+                stable_seconds=0.2 if engine == ENGINE_FLARE else 1.0,
                 state=state,
                 live=live,
                 status="waiting for server idle after prefill sample",
             )
             after = prefill_counter_snapshot(after_metrics, engine)
             d = counter_delta(after, before)
-            request_prompt_tokens = int(round(d.get("prompt_tokens_total", 0.0)))
-            kv_computed_tokens = int(round(d.get("prefill_kv_computed_tokens", 0.0)))
-            local_compute_tokens = int(round(d.get("prompt_tokens_local_compute", 0.0)))
-            cached_tokens = int(round(d.get("prompt_tokens_cached", 0.0)))
-            server_token_source = "request_total"
-            prompt_tokens = request_prompt_tokens
-            if engine == ENGINE_VLLM and kv_computed_tokens > 0:
-                prompt_tokens = kv_computed_tokens
-                server_token_source = "kv_computed"
-            elif engine == ENGINE_VLLM and local_compute_tokens > 0:
-                prompt_tokens = local_compute_tokens
-                server_token_source = "local_compute"
-            prefill_seconds = d.get("prefill_sum", 0.0)
-            prefill_count = d.get("prefill_count", 0.0)
-            request_success = d.get("request_success_total", 0.0)
-            valid = (
-                prefill_count >= 0.5
-                and request_success >= 0.5
-                and prompt_tokens > 0
-                and prefill_seconds > 0
+            evaluated = evaluate_prefill_server_delta(
+                d,
+                engine,
+                usage_prompt_tokens,
+                single_request_only=False,
             )
-            if (
-                usage_prompt_tokens is not None
-                and prompt_tokens > 0
-                and server_token_source == "request_total"
-            ):
-                # Treat a different prompt token count as contamination rather
-                # than silently producing a bad prefill rate.
-                valid = valid and abs(prompt_tokens - usage_prompt_tokens) <= 1
-            server_validation.update({
-                "server_valid": bool(valid),
-                "server_prompt_tokens": prompt_tokens,
-                "server_request_prompt_tokens": request_prompt_tokens,
-                "server_cached_tokens": cached_tokens,
-                "server_token_source": server_token_source,
-                "server_prefill_time": prefill_seconds,
-                "server_tok_per_sec": (prompt_tokens / prefill_seconds) if valid else 0.0,
-                "server_prefill_count": prefill_count,
-                "server_request_success": request_success,
-            })
-            if not valid:
-                server_validation["server_invalid_reason"] = (
-                    f"prefill_count={prefill_count}, request_success={request_success}, "
-                    f"prompt_tokens={prompt_tokens}, token_source={server_token_source}, "
-                    f"request_prompt_tokens={request_prompt_tokens}, "
-                    f"cached_tokens={cached_tokens}, prefill_seconds={prefill_seconds:.6f}"
-                )
+            server_validation.update(evaluated)
+            valid = bool(evaluated["server_valid"])
+            prompt_tokens = int(evaluated["server_prompt_tokens"])
+            prefill_seconds = float(evaluated["server_prefill_time"])
             if valid:
                 tps = prompt_tokens / prefill_seconds
                 if args.prefill_metric == "prometheus":
@@ -16552,7 +16760,7 @@ async def run_benchmark(args):
                     warmup_text = warmup_prefix + cached_warmup_text[len(cached_prefix):]
                 else:
                     warmup_text = warmup_prefix + cached_warmup_text
-                warmup_msgs = build_messages(warmup_ctx, warmup_text)
+                warmup_msgs = build_messages(warmup_ctx, warmup_text, prompt_style=args.prompt_style)
                 await measure_ttft(client, warmup_msgs)
 
                 # Prefill is ISL / TTFT. No baseline subtraction:
@@ -16597,7 +16805,7 @@ async def run_benchmark(args):
                         # Unique prefix per iteration → no prefix cache hit
                         prefix = f"[BENCH_{run_id}_CTX_{ctx}_R{r}] "
                         variant_text = prefix + context_cache[ctx][orig_prefix_len:]
-                        msgs = build_messages(ctx, variant_text)
+                        msgs = build_messages(ctx, variant_text, prompt_style=args.prompt_style)
                         sample = await measure_prefill_once(client, ctx, msgs)
                         if sample.get("tok_per_sec", 0) > 0:
                             prefill_samples.append(sample)
@@ -16619,6 +16827,9 @@ async def run_benchmark(args):
                         prefill_time = median(s["prefill_time"] for s in sample_set)
                         token_count = int(round(median(s["prompt_tokens"] for s in sample_set)))
                         tok_per_sec = median(s["tok_per_sec"] for s in sample_set)
+                        client_tok_per_sec = median(
+                            s.get("client_tok_per_sec", s["tok_per_sec"]) for s in sample_set
+                        )
                         server_samples = [s for s in sample_set if s.get("server_valid")]
                         server_tps = median(s["server_tok_per_sec"] for s in server_samples) if server_samples else 0.0
                         server_prefill_time = median(s["server_prefill_time"] for s in server_samples) if server_samples else 0.0
@@ -16631,6 +16842,22 @@ async def run_benchmark(args):
                             s.get("server_cached_tokens", 0)
                             for s in server_samples
                         ))) if server_samples else 0
+                        server_prefill_chunks = int(round(median(
+                            s.get("server_prefill_chunks", 0)
+                            for s in server_samples
+                        ))) if server_samples else 0
+                        server_snapshot_launches = int(round(median(
+                            s.get("server_snapshot_launches", 0)
+                            for s in server_samples
+                        ))) if server_samples else 0
+                        server_message_checkpoints = int(round(median(
+                            s.get("server_message_checkpoints", 0)
+                            for s in server_samples
+                        ))) if server_samples else 0
+                        server_readiness_wait_ms = round(median(
+                            s.get("server_readiness_wait_ms", 0.0)
+                            for s in server_samples
+                        ), 3) if server_samples else 0.0
                         server_token_source = (
                             server_samples[0].get("server_token_source", "")
                             if server_samples else ""
@@ -16645,6 +16872,7 @@ async def run_benchmark(args):
                             "ttft": raw_ttft,
                             "prefill_time": prefill_time,
                             "tok_per_sec": tok_per_sec,
+                            "client_tok_per_sec": client_tok_per_sec,
                             "baseline": baseline,
                             "samples": len(sample_set),
                             "prompt_tokens": token_count,
@@ -16656,8 +16884,12 @@ async def run_benchmark(args):
                             "server_cached_tokens": server_cached_tokens,
                             "server_token_source": server_token_source,
                             "server_samples": len(server_samples),
-                            "server_method": "prometheus" if server_samples else "",
+                            "server_method": f"prometheus:{server_token_source}" if server_samples else "",
                             "server_invalid_reason": invalid_reasons[0] if invalid_reasons else "",
+                            "server_prefill_chunks": server_prefill_chunks,
+                            "server_snapshot_launches": server_snapshot_launches,
+                            "server_message_checkpoints": server_message_checkpoints,
+                            "server_readiness_wait_ms": server_readiness_wait_ms,
                             "hardware_summary": summarize_hardware_history(
                                 state.hw_history[hw_measurement_start_idx:]
                             ),
@@ -16743,7 +16975,7 @@ async def run_benchmark(args):
                     warmup_text = warmup_prefix + cached_warmup_text[len(cached_prefix):]
                 else:
                     warmup_text = warmup_prefix + cached_warmup_text
-                warmup_msgs = build_messages(warmup_ctx, warmup_text)
+                warmup_msgs = build_messages(warmup_ctx, warmup_text, prompt_style=args.prompt_style)
                 warmup_task = asyncio.create_task(measure_ttft(client, warmup_msgs))
                 await wait_prefill_task_with_live(
                     warmup_task,
@@ -16815,6 +17047,8 @@ async def run_benchmark(args):
                         temperature=args.temperature,
                         forced_token_id=args.forced_token_id,
                         loop_detection=args.loop_detection,
+                        prompt_style=args.prompt_style,
+                        prefill_metric=args.prefill_metric,
                     )
                 finally:
                     state.prefill_contexts = saved_prefill_contexts
@@ -16893,6 +17127,8 @@ async def run_benchmark(args):
                             temperature=args.temperature,
                             forced_token_id=args.forced_token_id,
                             loop_detection=args.loop_detection,
+                            prompt_style=args.prompt_style,
+                            prefill_metric=args.prefill_metric,
                         )
                         if result.aggregate_tps == -2:
                             state.results[(ctx, conc)] = -2
@@ -16975,6 +17211,8 @@ async def run_benchmark(args):
                             temperature=args.temperature,
                             forced_token_id=args.forced_token_id,
                             loop_detection=args.loop_detection,
+                            prompt_style=args.prompt_style,
+                            prefill_metric=args.prefill_metric,
                         )
                         result.benchmark_mode = "burst-e2e"
                         if result.aggregate_tps == -2:
@@ -17106,7 +17344,8 @@ def print_final_results(results: list, concurrency_levels: list, context_lengths
             "Integrated scout rows come from the prefix-cache scout request that decode needs anyway. "
             "Server tok/s is optional Prometheus validation when the engine exports "
             "prefill counters and the exact counter delta is uncontaminated; for vLLM this "
-            "uses newly computed KV tokens, not request prompt tokens.[/dim]"
+            "uses newly computed KV tokens and for HyperFlare/Helios this uses cold prefill "
+            "tokens divided by non-speculative GPU replay time.[/dim]"
         )
         console.print()
 
@@ -17463,8 +17702,16 @@ def print_final_results(results: list, concurrency_levels: list, context_lengths
 
     summary_prefill = None
     summary_decode = None
+    show_summary_srv = False
 
     if prefill_results:
+        show_summary_srv = any(
+            isinstance(pr, dict)
+            and not pr.get("skipped")
+            and pr.get("server_tok_per_sec", 0) > 0
+            and pr.get("server_samples", 0) > 0
+            for pr in prefill_results.values()
+        )
         summary_prefill = Table(
             title=render_title("Prefill tok/s"),
             title_justify="left",
@@ -17476,19 +17723,33 @@ def print_final_results(results: list, concurrency_levels: list, context_lengths
         summary_prefill.add_column("tokens", justify="right", no_wrap=True)
         summary_prefill.add_column("TTFT s", justify="right", no_wrap=True)
         summary_prefill.add_column("tok/s", justify="right", no_wrap=True)
+        if show_summary_srv:
+            summary_prefill.add_column("srv", justify="right", no_wrap=True)
         summary_prefill.add_column("N", justify="right", no_wrap=True)
         for ctx in sorted(prefill_results.keys()):
             pr = prefill_results[ctx]
             if pr.get("skipped"):
-                summary_prefill.add_row(format_context(ctx), "skip", "—", "—", "0")
+                row_vals = [format_context(ctx), "skip", "—", "—"]
+                if show_summary_srv:
+                    row_vals.append("—")
+                row_vals.append("0")
+                summary_prefill.add_row(*row_vals)
                 continue
-            summary_prefill.add_row(
+            row_vals = [
                 format_context(ctx),
                 f"{pr.get('prompt_tokens', ctx):,}",
                 f"{pr.get('ttft', 0):.2f}",
                 f"{pr.get('tok_per_sec', 0):,.0f}",
-                str(pr.get("samples", "?")),
-            )
+            ]
+            if show_summary_srv:
+                srv = pr.get("server_tok_per_sec", 0)
+                row_vals.append(
+                    f"{srv:,.0f}"
+                    if srv > 0 and pr.get("server_samples", 0) > 0
+                    else "—"
+                )
+            row_vals.append(str(pr.get("samples", "?")))
+            summary_prefill.add_row(*row_vals)
 
     if results:
         summary_decode = Table(
@@ -17526,7 +17787,7 @@ def print_final_results(results: list, concurrency_levels: list, context_lengths
         # Screenshot-friendly final block: keep the two headline matrices on
         # one screen when the terminal is wide enough, otherwise preserve the
         # readable stacked layout.
-        prefill_width = 44
+        prefill_width = 54 if show_summary_srv else 44
         decode_width = 14 + len(concurrency_levels) * 12
         if console.width >= prefill_width + decode_width + 4:
             side_by_side = Table.grid(expand=False)
@@ -17618,7 +17879,7 @@ def save_results(results: list, args, filepath: str, prefill_results: dict = Non
                 "prefill_seconds": round(pr.get("prefill_time", pr["ttft"]), 3),
                 "tok_per_sec": round(pr["tok_per_sec"], 0),
                 "client_ttft_seconds": round(pr.get("ttft", 0), 3),
-                "client_tok_per_sec": round(pr["tok_per_sec"], 0),
+                "client_tok_per_sec": round(pr.get("client_tok_per_sec", pr["tok_per_sec"]), 0),
                 "prompt_tokens": pr.get("prompt_tokens", ctx),
                 "samples": pr.get("samples", 0),
                 "method": pr.get("method", "client"),
@@ -17632,6 +17893,10 @@ def save_results(results: list, args, filepath: str, prefill_results: dict = Non
                     "token_source": pr.get("server_token_source", ""),
                     "samples": pr.get("server_samples", 0),
                     "invalid_reason": pr.get("server_invalid_reason", ""),
+                    "prefill_chunks": pr.get("server_prefill_chunks", 0),
+                    "snapshot_launches": pr.get("server_snapshot_launches", 0),
+                    "message_checkpoints": pr.get("server_message_checkpoints", 0),
+                    "readiness_wait_ms": pr.get("server_readiness_wait_ms", 0.0),
                 },
                 "hardware_summary": pr.get("hardware_summary", {}),
             }
@@ -17641,6 +17906,7 @@ def save_results(results: list, args, filepath: str, prefill_results: dict = Non
             "version": VERSION,
             "engine": engine,
             "model": args.model,
+            "prompt_style": getattr(args, "prompt_style", "single"),
             "server": args.host if args.host.startswith("http") else f"{args.host}:{args.port or 5000}",
             "timestamp": datetime.now().isoformat(),
             "decode_mode": "request-count" if getattr(args, "request_count", 0) > 0 else "duration",
@@ -22350,12 +22616,21 @@ def parse_args():
              "(default: 8k,64k,128k)"
     )
     parser.add_argument(
-        "--prefill-metric", default="client",
-        help="Headline prefill timing source: client, auto, prometheus, or ttft. "
-             "client uses prompt_tokens / TTFT with no server dependency. auto uses "
-             "the same client headline and also collects Prometheus validation when "
-             "available. prometheus forces server counters as the headline. ttft is "
-             "a legacy alias for client. (default: client)"
+        "--prefill-metric", default="auto",
+        help="Headline prefill timing source: auto, client, prometheus, or ttft. "
+             "auto uses client prompt_tokens / TTFT as the headline and also collects "
+             "Prometheus Server tok/s validation whenever /metrics is available. "
+             "client skips Prometheus prefill validation. prometheus uses server "
+             "GPU/engine counters as the headline. ttft is a legacy alias for client. "
+             "(default: auto)"
+    )
+    parser.add_argument(
+        "--prompt-style", choices=("single", "multi"), default="single",
+        help="Chat message layout for context prompts. single places the reference "
+             "document and question in one user message (avoids artificial multi-turn "
+             "message-boundary checkpoint splits during cold prefill benchmarks). "
+             "multi uses the legacy 3-message user/assistant/user layout. "
+             "(default: single)"
     )
     parser.add_argument(
         "--token-targeting", choices=("estimate", "exact"), default="estimate",

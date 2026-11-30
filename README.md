@@ -23,7 +23,7 @@ Supports **SGLang**, **vLLM**, and **Flare** engines (auto-detected). Works with
 - **Live hardware panel** — GPU temperature, SM/memory utilization, VRAM usage, watts, clocks, PCIe rx/tx, plus CPU utilization/frequency and CPU package temperatures when exposed by the host
 - **Fabric diagnostics** — bundled CUDA/NCCL P2P diagnostic plus AMD CPU NUMA/xGMI bandwidth and latency diagnostic
 - **Event log** — right-side live history of warmup, readiness, skips, and cell completion while the dashboard redraws
-- **Prefill measurement** — integrated decode scout prefill by default, using client `prompt_tokens / TTFT`, with optional standalone cold-prefill profiling and live ETA for long-prefill rows
+- **Prefill measurement** — integrated decode scout prefill by default, using client `prompt_tokens / TTFT` with automatic Prometheus `Server tok/s` validation (vLLM, SGLang, and Flare GPU replay counters) shown in the live TUI, Phase 1 table, and Primary Summary, plus optional standalone cold-prefill profiling and live ETA for long-prefill rows
 - **Mixed prefill + decode** — `--mixed-prefill-contexts` measures the TTFT of a long prompt that arrives while other streams decode, against the same length alone, and what its prefill costs the running streams' decode throughput
 - **Scheduler tests** — `--scheduler all` runs seven load patterns against the server's scheduler (long-prompt arrivals under decode, bursts above the slot/lane limit, KV-filling agent conversations, short requests behind long prefills, overload and drain, abort storms, a long mixed soak), samples `/metrics`, detects stalls, and exits 2 when a scenario fails; `--sched-ab-fairness off,0.4` A/Bs vLLM's prefill compute share live on one server
 - **Completion-token statistics mode** — adaptive task benchmark for long-answer quality/token-efficiency tests such as GLM dense MLA vs NSA; warms prefill once, finds the fastest decode concurrency, then collects completion-token distributions
@@ -183,7 +183,8 @@ python3 llm_decode_bench.py --port 8000 --model glm-5.3-flash --tool-eval \
 | `--loop-detection` / `--no-loop-detection` | enabled | Check each decode response for sustained exact repetition, including warmup. Confirmed loops invalidate the cell instead of reporting throughput |
 | `--display-mode` | `screen` | `screen` uses an alternate-screen dashboard; `live` uses inline updates; `plain` disables the dashboard. Press `o` for an output preview in `screen`/`live` mode |
 | `--prefill-contexts` | `8k,64k,128k` | Extra scout prefill contexts in default mode; standalone profile contexts with `--standalone-prefill` |
-| `--prefill-metric` | `client` | Prefill headline source: `client`, `auto`, or `prometheus`. `auto` adds Prometheus validation when available |
+| `--prefill-metric` | `auto` | Prefill headline source: `auto`, `client`, or `prometheus`. `auto` uses client `prompt_tokens / TTFT` as headline and collects Prometheus `Server tok/s` validation whenever `/metrics` is available |
+| `--prompt-style` | `single` | Context prompt layout: `single` puts document and question in one `user` message (avoids artificial multi-turn checkpoint splits during cold prefill); `multi` uses the legacy 3-message layout |
 | `--standalone-prefill` | `false` | Run the old repeated cold-prefill profile before decode |
 | `--prefill-only` | `false` | Run standalone cold-prefill profiling and exit before sustained decode; JSON and final table include hardware/PCIe summaries when hardware sampling is enabled |
 | `--mixed-prefill-contexts` | | Prompt lengths (k suffix) for the mixed prefill + decode phase, which runs after the other phases. Empty disables it. See [Mixed Prefill + Decode](#mixed-prefill--decode) |
@@ -436,9 +437,17 @@ not part of the decode matrix are measured once as lightweight scout-only
 samples, so default runs still include the 8k sanity point without restoring the
 old repeated standalone prefill phase.
 
-The headline metric is client-side `prompt_tokens / TTFT`. If the engine exports
-clean Prometheus prefill counters, standalone mode can also print a server-side
-validation value.
+The headline metric is client-side `prompt_tokens / TTFT`. By default
+(`--prefill-metric auto`), whenever the engine exports clean Prometheus prefill
+counters (vLLM newly computed KV tokens, SGLang `prefill_forward`, or Flare
+cold prefill tokens divided by non-speculative GPU replay time), the benchmark
+also records server-side `Server tok/s` validation across integrated scouts,
+scout-only rows, and standalone prefill runs, displaying it as the `srv` column
+in the live `PREFILL` panel and the final `Primary Summary`. Context prompts
+default to a single `user` message (`--prompt-style single`) with two-point
+affine token calibration (and CPU-only `/v1/messages/count_tokens` refinement
+on Flare) so buckets target `ctx - 4` tokens and stay cleanly inside power-of-2
+chunk boundaries.
 
 Default integrated prefill contexts are the union of the non-zero decode
 contexts from `--contexts` and the configured `--prefill-contexts`. This removes
@@ -1293,9 +1302,11 @@ you want to use a custom binary.
 Prefill headline throughput is client `prompt_tokens / TTFT`. In the default
 mode these samples come from decode scout requests plus any scout-only extra
 contexts, so the benchmark no longer pays for a repeated standalone prefill
-phase. If Prometheus exposes uncontaminated prefill counters, standalone prefill
-mode can also show server-side throughput as validation. Prometheus is not
-required for the headline prefill number.
+phase. With the default `--prefill-metric auto`, whenever Prometheus exposes
+uncontaminated prefill counters (vLLM, SGLang, or Flare GPU replay timers), the
+benchmark also collects server-side throughput as validation and displays it in
+the live dashboard, Phase 1 table, and Primary Summary `srv` column. Prometheus
+is not required for the headline prefill number.
 
 See [methodology and tool parity notes](docs/aiperf-parity-report-2026-04-26.md) for current comparison data and known workload-parity limits.
 

@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.9.2 - 2026-11-30
+
+### Flare GPU prefill metrics, live `srv` column, and chunk-safe single-turn prompts
+
+- **Flare Prometheus prefill validation (`Server tok/s`)**:
+  - Scrapes Flare's Prometheus prefill counters (`flare_prefill_tokens_total`,
+    `flare_replay_gpu_nanoseconds_total`, `flare_speculative_gpu_nanoseconds_total`,
+    and `flare_graph_launches_total{kind="prefill"|"snapshot"}`) to report
+    pure GPU cold-prefill throughput alongside client `prompt_tokens / TTFT`,
+    with contamination checks against `usage.prompt_tokens`.
+  - Works across all three prefill paths: integrated decode scouts, scout-only
+    extra contexts (`--prefill-contexts`), and `--standalone-prefill` /
+    `--prefill-only`.
+  - Stores Flare prefill diagnostics under `prefill.<ctx>.server_validation` in
+    the output JSON (`prefill_chunks`, `snapshot_launches`,
+    `message_checkpoints`, `readiness_wait_ms`), plus `client_tok_per_sec` and
+    `metadata.prompt_style`.
+  - Computes live and per-cell Flare KV utilization from
+    `(flare_total_kv_pages - flare_free_kv_pages) / flare_total_kv_pages`, and
+    waits for `flare_retiring_request_slots`, `flare_http_inflight_requests`,
+    and `flare_frontend_active_workers` to drain cleanly between prefill
+    samples.
+- **`--prefill-metric` default `auto` and `srv` column in TUI + Primary Summary**:
+  - `--prefill-metric` now defaults to `auto` (client `prompt_tokens / TTFT` as
+    the headline plus automatic Prometheus `Server tok/s` validation whenever
+    `/metrics` is available). Pass `--prefill-metric client` to skip server
+    prefill validation or `--prefill-metric prometheus` to use server counters
+    as the headline.
+  - The live TUI `PREFILL` panel now displays a `srv` column in wide mode
+    (`ctx | TTFT | tok/s | srv | N`, widening automatically when server prefill
+    metrics are present) and `tok/s (gpu srv)` in compact panels.
+  - The bottom `Primary Summary -> Prefill tok/s` table also includes the `srv`
+    column whenever server prefill validation is available.
+- **Single-turn prompts (`--prompt-style single|multi`, default `single`)**:
+  - Context prompts now place the reference document and question in a single
+    `user` message by default instead of the legacy 3-message
+    `user/assistant/user` sequence, avoiding artificial multi-turn
+    message-boundary checkpoint splits during cold prefill benchmarks.
+    `--prompt-style multi` restores the legacy layout.
+- **Two-point affine token calibration & chunk-safe Flare targeting**:
+  - Estimate-mode token calibration now fits `wrapper_tokens + body_chars / chars_per_token`
+    with a two-point probe so long contexts do not drift from chat-template
+    overhead (cached per engine, model, and prompt style).
+  - On Flare servers exposing CPU-only `/v1/messages/count_tokens`, each
+    context bucket (`>= 1024`) is refined in 1–2 quick calls to `ctx - 4`
+    tokens so unique per-sample prefixes never spill past power-of-2 prefill
+    chunk boundaries (8K / 16K / 64K / 128K).
+
 ## lil-bench 1.7.1 - 2026-11-04
 
 ### Servers with an API key
