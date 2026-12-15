@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -20,6 +21,21 @@ DEVICE = re.compile(
 PRIVATE_OPTIONS = ("--container", "--server-log", "--api-key-file")
 
 
+def mask_options(argv: list[str], *, client: bool) -> None:
+    for index, arg in enumerate(argv):
+        option, separator, _ = arg.partition("=")
+        # The client stores the original spelling of argparse's unique prefixes.
+        if client:
+            private = len(option) > 2 and any(name.startswith(option) for name in PRIVATE_OPTIONS)
+        else:
+            private = option.replace("_", "-") == "--api-key-file"
+        if private:
+            if separator:
+                argv[index] = option + "=[redacted]"
+            elif index + 1 < len(argv):
+                argv[index + 1] = "[redacted]"
+
+
 def redact(document: dict) -> None:
     """Mask known identifiers in a freshly parsed result, leaving its measurements in place."""
     results = document.get("results") or {}
@@ -29,25 +45,26 @@ def redact(document: dict) -> None:
         if diagnostics.get(key):
             diagnostics[key] = "[redacted]"
 
-    argv = (document.get("client") or {}).get("argv") or []
-    for index, arg in enumerate(argv):
-        option, separator, _ = arg.partition("=")
-        if option in PRIVATE_OPTIONS:
-            if separator:
-                argv[index] = option + "=[redacted]"
-            elif index + 1 < len(argv):
-                argv[index + 1] = "[redacted]"
+    mask_options((document.get("client") or {}).get("argv") or [], client=True)
+    server = document.get("server") or {}
+    mask_options(server.get("argv") or [], client=False)
+    options = server.get("options") or {}
+    if "api-key-file" in options:
+        options["api-key-file"] = "[redacted]"
 
-    # The runner records its interpreter, script and output paths, and echoes
-    # the output path in its log. Leave model arguments and other options alone.
+    # Replace the deepest directory first so a shared parent cannot hide
+    # the start of a longer path before we mask it in the log.
     command = results.get("bench_command") or []
+    directories = set()
     for index, arg in enumerate(command):
         if (index < 2 or command[index - 1] == "--output") and Path(arg).is_absolute():
-            directory = str(Path(arg).parent)
-            if directory != "/":
-                command[index] = "[redacted]/" + Path(arg).name
-                if results.get("bench_log_tail"):
-                    results["bench_log_tail"] = results["bench_log_tail"].replace(directory + "/", "[redacted]/")
+            path = Path(arg)
+            if path.parent != Path(path.anchor):
+                command[index] = "[redacted]/" + path.name
+                directories.add(str(path.parent) + "/")
+    if results.get("bench_log_tail"):
+        for directory in sorted(directories, key=len, reverse=True):
+            results["bench_log_tail"] = results["bench_log_tail"].replace(directory, "[redacted]/")
 
     # Device lists also appear in nested environments, logs and nvidia-smi text.
     aliases = {}
@@ -81,10 +98,16 @@ def main(argv: list[str]) -> int:
         if not isinstance(document, dict) or document.get("schema") != SCHEMA:
             raise ValueError
         redact(document)
-        text = json.dumps(document, indent=2, allow_nan=False) + "\n"
-        # The copy can still contain private notes and server logs.
-        with open(args.output, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
-            stream.write(text)
+        # Publish only a complete copy. A same-directory hard link cannot
+        # overwrite another file, including the input or a concurrent export.
+        temporary = tempfile.NamedTemporaryFile(dir=args.output.parent, mode="w", encoding="utf-8", delete=False)
+        try:
+            with temporary:
+                json.dump(document, temporary, indent=2, allow_nan=False)
+                temporary.write("\n")
+            os.link(temporary.name, args.output)
+        finally:
+            os.unlink(temporary.name)
     except FileExistsError:
         print("Output already exists. Choose a new file.", file=sys.stderr)
         return 1

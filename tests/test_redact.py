@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from lil_bench import SCHEMA, redact, standard, upload  # noqa: E402
+from lil_bench import SCHEMA, redact, server, standard, upload  # noqa: E402
 
 
 @pytest.mark.parametrize("compressed", [False, True])
@@ -49,6 +49,7 @@ def test_redact_saved_result(tmp_path, monkeypatch, compressed):
         assert report[key] == result[key]
     assert result["hardware"]["gpus"] == report["hardware"]["gpus"]
     assert result["results"]["bench"]["results"] == report["results"]["bench"]["results"]
+    assert result["results"]["bench_log_tail"] == "saved [redacted]/run.json"
     assert "node-model-GPU-FP8" in result["results"]["bench_command"]
     assert result["server"]["environment"]["OMP_NUM_THREADS"] == "8"
     first, second = result["server"]["environment"]["CUDA_VISIBLE_DEVICES"].split(",")
@@ -83,3 +84,42 @@ def test_mig_and_missing_hostname():
     redact.redact(document)
     assert uuid not in json.dumps(document)
     assert "example-host" not in diagnostics["uname"]
+
+
+@pytest.mark.parametrize("args", [
+    ["--cont", "example-instance", "--server-l=/private/log", "--api-key-f", "/private/key"],
+    ["--container=example-instance", "--server-log", "/private/log", "--api-key-file=/private/key"],
+])
+def test_redact_recorded_options(monkeypatch, args):
+    # argparse accepts unique prefixes. The saved argv keeps the original spelling.
+    parsed = standard.parse_args(args)
+    assert parsed.api_key_file == "/private/key" and parsed.server_log == "/private/log"
+    monkeypatch.setattr(sys, "argv", ["lil-bench", *args])
+    document = {"client": {"argv": standard._safe_argv()}}
+    redact.redact(document)
+    assert "example-instance" not in json.dumps(document) and "/private/" not in json.dumps(document)
+
+
+@pytest.mark.parametrize("args", [["--api-key-file", "/private/key"], ["--api_key_file=/private/key"]])
+def test_redact_server_key_path_in_argv_and_options(args):
+    command = ["flare", "run", "model", "--gpus", "0,1", *args]
+    options = server.parse_serve_args(command, command="run")["options"]
+    document = {"server": {"argv": server.redact_argv(command), "options": server.redact_options(options)}}
+    redact.redact(document)
+    assert "/private/key" not in json.dumps(document)
+    assert document["server"]["options"]["gpus"] == "0,1"
+
+
+def test_failed_write_is_retryable(tmp_path, monkeypatch):
+    source, output = tmp_path / "input.json", tmp_path / "review.json"
+    source.write_text(json.dumps({"schema": SCHEMA}))
+
+    def fail_write(document, stream, **kwargs):
+        stream.write("{")
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dump", fail_write)
+        assert standard.main(["redact", str(source), str(output)]) != 0
+    assert list(tmp_path.iterdir()) == [source]
+    assert standard.main(["redact", str(source), str(output)]) == 0
