@@ -123,3 +123,103 @@ def test_failed_write_is_retryable(tmp_path, monkeypatch):
         assert standard.main(["redact", str(source), str(output)]) != 0
     assert list(tmp_path.iterdir()) == [source]
     assert standard.main(["redact", str(source), str(output)]) == 0
+
+
+@pytest.mark.parametrize("level", ["minimal", "standard", "strict"])
+def test_public_copy_preserves_benchmark_display_inputs(tmp_path, monkeypatch, level):
+    # Model the public run list, performance charts, topology, timeline and integrity panels.
+    report = {
+        "schema": SCHEMA, "run_id": "sample", "status": "complete", "profile": "standard",
+        "client": {"argv": ["--tok", "old-identifier", "--container", "example-instance"]},
+        "hardware": {"gpus": [{"name": "Example", "uuid_hash": "hash", "pcie_gen": 5}],
+                     "pcie": {"nvidia_smi_topo": "GPU0 GPU1\nGPU0 X NODE\nGPU1 NODE X"}},
+        "server": {"environment": {"HF_TOKEN": "old-secret"}, "model": "org/model",
+                   "options": {"tensor-parallel-size": "2", "max-tokens": "8192"},
+                   "limits": {"max_model_len": 8192}, "url": "http://192.168.1.9:8000"},
+        "flare": {"log": {"text": "startup details"}, "startup": {"kv_tokens": 40960},
+                  "collectives": {"profiles": [{"transport": "push"}]}},
+        "results": {"bench": {"startup_diagnostics": {"hostname": "example-host"},
+                              "event_log": ["prefill start"], "prefill": {"8192": {"tok_per_sec": 4500}},
+                              "results": [{"aggregate_tps": 120, "concurrency": 2, "context_tokens": 0}]},
+                    "p2pmark": {"status": "skipped", "reason": "insufficient memory"},
+                    "bench_log_tail": "Authorization: Bearer example-credential"},
+        "summary": {"decode": [{"tok_s": 120}]}, "integrity": {"status": "unmodified"},
+        "phases": [{"name": "prefill 8k"}], "telemetry": [{"watts": 240}],
+        "pcie_telemetry": [{"width": 16}], "server_telemetry": [{"busy": 2}],
+    }
+    source, output = tmp_path / "run.gz", tmp_path / "review.json"
+    original = upload.compress(report)
+    source.write_bytes(original)
+    requests = []
+
+    def receive(url, token, data, timeout):
+        assert url.endswith("/api/bench/runs")
+        requests.append(json.loads(gzip.decompress(data)))
+        return {"url": "https://example.test/bench/runs/sample"}
+
+    monkeypatch.setattr(upload, "_request", receive)
+    flags = [] if level == "standard" else ["--redact", level]
+    assert standard.main(["redact", str(source), str(output), "--level", level]) == 0
+    assert not requests
+    for path in (source, output):
+        assert standard.main(["upload", str(path), "--token", "placeholder", *flags]) == 0
+    assert source.read_bytes() == original
+    text = output.read_text()
+    result = json.loads(text)
+    assert requests == [result, result]
+    for secret in ("old-secret", "old-identifier", "example-credential"):
+        assert secret not in text
+    for value in ("example-host", "example-instance", "192.168.1.9"):
+        assert (value in text) == (level == "minimal")
+    for value in ("startup details", "prefill start", "Authorization: Bearer ***"):
+        assert (value in text) == (level != "strict")
+    for key in report.keys() - {"client", "server", "flare", "results"}:
+        assert result[key] == report[key]
+    for key in ("model", "options", "limits"):
+        assert result["server"][key] == report["server"][key]
+    for key in ("startup", "collectives"):
+        assert result["flare"][key] == report["flare"][key]
+    assert result["results"]["p2pmark"] == report["results"]["p2pmark"]
+    for key in ("prefill", "results"):
+        assert result["results"]["bench"][key] == report["results"]["bench"][key]
+
+
+def test_addresses_and_credentials_preserve_versions_and_pcie():
+    document = {"server": {"argv": ["serve", "--api-key", "first", "second"],
+                           "options": {"hf-token": "hidden"}, "url": "http://user:pass@[fd01::1]:8000"},
+                "client": {"note": "10.1.2.3 100.64.0.10 172.16.3.2 fe80::33 10.1.2 0000:03:00.0 127.0.0.1"}}
+    redact.redact(document)
+    assert document["server"]["argv"] == ["serve", "--api-key", "***", "***"]
+    assert document["server"]["options"] == {"hf-token": "***"}
+    assert document["server"]["url"] == "http://***@redacted.invalid:8000"
+    assert document["client"]["note"] == "redacted.invalid " * 4 + "10.1.2 0000:03:00.0 127.0.0.1"
+
+
+def test_collectives_upload_keeps_endpoint_and_measurements(tmp_path, monkeypatch):
+    from lil_bench.collectives import SCHEMA as collectives_schema, command
+
+    assert command.parse_args([]).redact == standard.parse_args([]).redact == "standard"
+    assert command.parse_args(["--redact", "strict"]).redact == "strict"
+    source = tmp_path / "collectives.json"
+    results = {"fabric": {"bandwidth": 65.2}}
+    source.write_text(json.dumps({"schema": collectives_schema, "results": results,
+                                  "environment": {"CUDA_VISIBLE_DEVICES": "GPU-11111111-2222-3333-4444-555555555555"}}))
+
+    def receive(url, token, data, timeout):
+        assert url.endswith("/api/bench/collectives")
+        document = json.loads(gzip.decompress(data))
+        assert document["results"] == results and document["environment"]["CUDA_VISIBLE_DEVICES"] == "[device-0]"
+        return {}
+
+    monkeypatch.setattr(upload, "_request", receive)
+    assert standard.main(["upload", str(source), "--token", "placeholder"]) == 0
+
+
+@pytest.mark.parametrize("data", [b"invalid", b'{"schema":"other"}', gzip.compress(b"{}")[:-3]])
+def test_invalid_upload_never_falls_back_to_original(tmp_path, monkeypatch, data):
+    source = tmp_path / "run"
+    source.write_bytes(data)
+    monkeypatch.setattr(upload, "_request", lambda *a, **kw: pytest.fail("unexpected network request"))
+    assert standard.main(["upload", str(source), "--token", "placeholder"]) == standard.EXIT_UPLOAD
+    with pytest.raises(SystemExit):
+        standard.main(["upload", str(source), "--redact", "none"])

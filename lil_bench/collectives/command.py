@@ -24,12 +24,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import DEFAULT_SITE, TOKEN_URL_PATH, VERSION
-from .. import inventory, p2p, telemetry, upload
+from .. import inventory, p2p, redact, telemetry, upload
 from . import HIDDEN, NCCL_REFERENCE, PROBE_VERSION, QUICK_ROWS, ROWS, SCHEMA, render, summary, system
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 EXIT_NO_TOKEN, EXIT_SETUP, EXIT_MEASURE, EXIT_UPLOAD = 2, 3, 4, 5
-UPLOAD_PATH = "/api/bench/collectives"
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -55,6 +54,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--token", default=os.environ.get("LIL_BENCH_TOKEN", ""),
                         help="uploader identifier (default: $LIL_BENCH_TOKEN)")
     parser.add_argument("--site", default=os.environ.get("LIL_BENCH_SITE", DEFAULT_SITE))
+    redact.add_level(parser)
     parser.add_argument("--no-upload", action="store_true", help="measure and save locally only")
     parser.add_argument("--note", default="", help="free text stored with the result (max 500 characters)")
     parser.add_argument("--report", nargs="+", metavar="FILE", help="print saved results instead of measuring")
@@ -306,13 +306,13 @@ def main(argv: list[str]) -> int:
     if args.no_upload or status == "interrupted":
         return 0 if status == "complete" else EXIT_MEASURE
     try:
-        reply = upload.upload_bytes(args.site, args.token, path.read_bytes(), path=UPLOAD_PATH)
+        reply = upload.upload_result(args.site, args.token, path, args.redact)
     except upload.UploadError as error:
         out.error_panel("Upload failed", [str(error), "The result is saved; upload it later with:",
-                                          f"  lil-bench upload {path}",
+                                          f"  lil-bench upload {path} --redact {args.redact}",
                                           "(in the image: docker run --rm -v \"$PWD\":/cache/lil-bench -e LIL_BENCH_TOKEN=… "
                                           "--entrypoint lil-bench ghcr.io/local-inference-lab/lil-collectives upload "
-                                          f"/cache/lil-bench/{path.name})"])
+                                          f"/cache/lil-bench/{path.name} --redact {args.redact})"])
         return EXIT_UPLOAD
     out.ok(f"uploaded: {reply.get('url')}")
     out.info(f"share this link; all collectives results: {args.site.rstrip('/')}/bench/collectives")

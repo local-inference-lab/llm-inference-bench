@@ -22,7 +22,6 @@ It goes to the server only and is never uploaded.
 from __future__ import annotations
 
 import argparse
-import gzip
 import importlib.util
 import json
 import os
@@ -36,7 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import DEFAULT_SITE, SCHEMA, STANDARD, TOKEN_URL_PATH, VERSION
-from . import collectives, flare, integrity, inventory, p2p, server, telemetry, upload
+from . import flare, integrity, inventory, p2p, redact, server, telemetry, upload
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / "llm_decode_bench.py"
@@ -563,6 +562,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--server-log", default="", help="Flare startup log, for a Flare server started outside Docker")
     parser.add_argument("--profile", choices=sorted(PROFILES), default="standard",
                         help="'quick' is for testing the setup; its uploads are kept out of statistics")
+    redact.add_level(parser)
     parser.add_argument("--no-upload", action="store_true", help="measure and save locally only")
     parser.add_argument("--no-p2pmark", action="store_true")
     parser.add_argument("--allow-busy", action="store_true",
@@ -574,6 +574,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     # Defined so that "--api-key VALUE" is refused instead of being read as --api-key-file.
     parser.add_argument("--api-key", dest="api_key_argv", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.command == "upload" and args.no_upload:
+        parser.error("upload and --no-upload exclude each other")
     if args.api_key_argv is not None:
         parser.error("the API key is not taken on the command line, where every process list shows it: "
                      "use --api-key-file PATH or set LIL_BENCH_API_KEY")
@@ -759,16 +761,8 @@ def command_upload(out: Output, args) -> int:
         return 1
     if not args.token:
         return no_token(out, args.site, "LIL_BENCH_TOKEN is not set in this container.")
-    payload = Path(args.file).read_bytes()
-    if not payload.startswith(b"\x1f\x8b"):
-        payload = gzip.compress(payload, compresslevel=9)
     try:
-        schema = json.loads(gzip.decompress(payload)).get("schema")
-    except (OSError, ValueError):
-        schema = None
-    path = "/api/bench/collectives" if schema == collectives.SCHEMA else "/api/bench/runs"
-    try:
-        reply = upload.upload_bytes(args.site, args.token, payload, path=path)
+        reply = upload.upload_result(args.site, args.token, Path(args.file), args.redact)
     except upload.UploadError as error:
         out.error_panel("Upload failed", [str(error)])
         return EXIT_UPLOAD
@@ -1045,10 +1039,10 @@ def command_run(out: Output, args) -> int:
     if args.no_upload or status == "interrupted":
         return 0 if status != "failed" else EXIT_BENCH
     try:
-        reply = upload.upload_bytes(args.site, args.token, path.read_bytes())
+        reply = upload.upload_result(args.site, args.token, path, args.redact)
     except upload.UploadError as error:
         out.error_panel("Upload failed", [str(error), "The result is saved; upload it later with:",
-                                          f"  docker exec -e LIL_BENCH_TOKEN=… <container> lil-bench upload {path}"])
+                                          f"  docker exec -e LIL_BENCH_TOKEN=… <container> lil-bench upload {path} --redact {args.redact}"])
         return EXIT_UPLOAD
     out.ok(f"uploaded: {reply.get('url')}")
     return 0 if status == "complete" else EXIT_BENCH
@@ -1062,28 +1056,9 @@ def _bench_version() -> str | None:
         return None
 
 
-SECRET_ARGS = ("--token", "--api-key")
-
-
-def _secret_arg(name: str) -> bool:
-    """--token or --api-key, also as the abbreviation argparse accepts (--tok)."""
-    return len(name) > 2 and any(option.startswith(name) for option in SECRET_ARGS)
-
-
 def _safe_argv() -> list[str]:
-    argv, skip = [], False
-    for arg in sys.argv[1:]:
-        name, sep, _ = arg.partition("=")
-        if skip:
-            argv.append("***")
-            skip = False
-        elif sep and _secret_arg(name):
-            argv.append(f"{name}=***")
-        elif _secret_arg(arg):
-            argv.append(arg)
-            skip = True
-        else:
-            argv.append(arg)
+    argv = sys.argv[1:]
+    redact.mask_options(argv, client=True, minimal=True)
     return argv
 
 
@@ -1105,7 +1080,6 @@ def scrub(value, secrets: list[str]):
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["redact"]:
-        from . import redact
         return redact.main(argv[1:])
     if argv[:1] == ["collectives"]:
         from .collectives.command import main as collectives_main
