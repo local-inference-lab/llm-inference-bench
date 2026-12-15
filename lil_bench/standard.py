@@ -550,6 +550,7 @@ def no_token(out: Output, site: str, reason: str) -> int:
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="lil-bench", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.epilog = "lil-bench redact SOURCE OUTPUT writes a local copy for review before public upload."
     parser.add_argument("command", nargs="?", default="run", choices=("run", "upload", "inventory", "whoami"),
                         help="'lil-bench collectives --help' measures the GPUs' all-reduce transports instead")
     parser.add_argument("file", nargs="?", help="result file for 'upload'")
@@ -1103,6 +1104,9 @@ def scrub(value, secrets: list[str]):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["redact"]:
+        from . import redact
+        return redact.main(argv[1:])
     if argv[:1] == ["collectives"]:
         from .collectives.command import main as collectives_main
         return collectives_main(argv[1:])

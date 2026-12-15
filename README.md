@@ -266,7 +266,22 @@ Your identifier and the ready command are at
 takes about 15–30 minutes: hardware and PCIe inventory, p2pmark, prefill 32k
 and 128k, decode C1/C8/C16 at 0/64k/128k context, with GPU clocks, power and
 throttle reasons sampled throughout. The result is saved in the container at
-`/cache/lil-bench/<run>.json.gz` and uploaded to your private run list.
+`/cache/lil-bench/<run>.json.gz`. **Uploads are public** under your GitHub
+account. To inspect a copy first, run with `--no-upload`, then use:
+
+```bash
+lil-bench redact run.json.gz review.json
+# Inspect review.json before deciding to publish.
+lil-bench upload review.json
+```
+
+`redact` reads a saved standard or quick result (plain JSON or gzip) and
+writes a new plain JSON file without contacting the site. It masks the
+hostname and uname diagnostics, full GPU and MIG UUIDs, container and
+log/key file arguments, and the benchmark runner's local directories.
+GPU hashes and benchmark measurements remain available for comparison.
+Review notes, URLs, serving commands and logs for other identifying details.
+The original file and the default upload behavior are unchanged.
 
 p2pmark runs next to the loaded model in its own process: about 0.6 GiB per
 GPU for its CUDA context, 0.5 GiB more for the NCCL all-reduce comparison, and
