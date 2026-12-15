@@ -781,9 +781,10 @@ def test_malformed_and_rejected_tokens(monkeypatch, capsys, site):
 
 def test_upload_command(monkeypatch, capsys, site, tmp_path):
     path = tmp_path / "run.json.gz"
-    path.write_bytes(upload.compress({"run_id": "x"}))
+    result = {"schema": standard.SCHEMA, "run_id": "x"}
+    path.write_bytes(upload.compress(result))
     code, out = run_main(["upload", str(path), "--site", site.url], monkeypatch, capsys, {"LIL_BENCH_TOKEN": GOOD_TOKEN})
-    assert code == 0 and "https://site/bench/runs/r1" in out and site.uploads == [{"run_id": "x"}]
+    assert code == 0 and "https://site/bench/runs/r1" in out and site.uploads == [result]
 
 
 STUB_BENCH = r'''
@@ -857,11 +858,13 @@ def test_quick_run_end_to_end_with_stub_bench(monkeypatch, capsys, site, tmp_pat
                                                    [("http://127.0.0.1:5091", tmp_path / "results")])
     assert measured["status"] == ("skipped" if p2pmark == "disabled" else "ok")
     command = document["results"]["bench_command"]
+    assert command[1] == "[redacted]/llm_decode_bench.py"
     assert command[command.index("--concurrency") + 1] == "1,2"
     assert command[command.index("--prefill-contexts") + 1] == "8192"
     assert GOOD_TOKEN not in json.dumps(document)
     saved = list((tmp_path / "results").glob("*.json.gz"))
     assert len(saved) == 1 and json.loads(gzip.decompress(saved[0].read_bytes()))["run_id"] == document["run_id"]
+    assert json.loads(gzip.decompress(saved[0].read_bytes()))["results"]["bench_command"][1] == str(stub)
     assert not list((tmp_path / "results").glob("*.events.jsonl"))
 
 

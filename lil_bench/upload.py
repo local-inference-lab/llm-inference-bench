@@ -7,8 +7,9 @@ import json
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-from . import VERSION
+from . import VERSION, collectives, redact
 
 USER_AGENT = f"lil-bench/{VERSION}"
 
@@ -46,6 +47,17 @@ def whoami(site: str, token: str) -> dict:
 
 def compress(document: dict) -> bytes:
     return gzip.compress(json.dumps(document, separators=(",", ":")).encode(), compresslevel=9)
+
+
+def upload_result(site: str, token: str, source: Path, level: str) -> dict:
+    """Apply the same policy as offline export, without modifying the local file."""
+    try:
+        document = redact.load_result(source, level)
+        payload = compress(document)
+    except (OSError, ValueError) as error:
+        raise UploadError("Cannot prepare result for upload. Check the file and schema.") from error
+    path = "/api/bench/collectives" if document["schema"] == collectives.SCHEMA else "/api/bench/runs"
+    return upload_bytes(site, token, payload, path=path)
 
 
 def upload_bytes(site: str, token: str, payload: bytes, attempts: int = 3, sleep=time.sleep,

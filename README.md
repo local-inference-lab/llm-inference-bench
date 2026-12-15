@@ -266,7 +266,48 @@ Your identifier and the ready command are at
 takes about 15–30 minutes: hardware and PCIe inventory, p2pmark, prefill 32k
 and 128k, decode C1/C8/C16 at 0/64k/128k context, with GPU clocks, power and
 throttle reasons sampled throughout. The result is saved in the container at
-`/cache/lil-bench/<run>.json.gz` and uploaded to your private run list.
+`/cache/lil-bench/<run>.json.gz`. **Uploads are public** under your GitHub
+account. Automatic uploads and `lil-bench upload` use **standard** redaction
+by default. The local result keeps its diagnostic details and the existing
+credential masking. Use `--no-upload` to review a copy before publishing.
+
+#### Choose what to share
+
+| Report data | Minimal | Standard (default) | Strict |
+| --- | --- | --- | --- |
+| Recognized credentials and full GPU/MIG UUIDs | Mask | Mask | Mask |
+| Startup hostname and uname | Keep | Mask | Mask |
+| Container argument, runner directories, log and key file arguments | Keep | Mask | Mask |
+| Private IP addresses in text | Keep | Mask | Mask |
+| Benchmark log tail, event log and Flare log text | Filter | Filter | Clear |
+| GPU specs and hashes, PCIe topology, model, settings and integrity verdict | Keep | Keep | Keep |
+| Decode, prefill, latency, telemetry and phase timings | Keep | Keep | Keep |
+
+Each level filters retained text using its own rules. Strict can leave log
+panels empty. It keeps the structured data for charts and comparisons,
+including skipped tests and failures. The uploader, notes and stable GPU
+hashes remain public. Review free text, DNS names, model paths, commands
+and logs for other identifiers. No preset guarantees anonymity.
+
+```bash
+lil-bench --no-upload
+lil-bench redact run.json.gz review.json       # standard, offline
+# Inspect review.json before deciding to publish.
+lil-bench upload review.json
+```
+
+`redact` reads a standard, quick or collectives result (plain JSON or gzip)
+and writes a new plain JSON file without contacting the site or overwriting
+an existing file. Use `--redact` on runs, exports and uploads. The offline
+command also accepts `--level`. Choose the same level when uploading a
+reviewed copy. Filtering runs again and cannot restore removed data.
+
+```bash
+lil-bench redact run.json.gz detailed.json --level minimal
+lil-bench redact run.json.gz limited.json --level strict
+lil-bench upload limited.json --redact strict
+lil-bench --redact strict                      # measure and upload
+```
 
 p2pmark runs next to the loaded model in its own process: about 0.6 GiB per
 GPU for its CUDA context, 0.5 GiB more for the NCCL all-reduce comparison, and
