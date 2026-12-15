@@ -47,6 +47,11 @@ def add_level(parser: argparse.ArgumentParser, *, offline: bool = False) -> None
                              "Minimal keeps host details. Strict also clears diagnostic logs.")
 
 
+def key_file_option(name: str) -> bool:
+    name = name.replace("_", "-")
+    return name.startswith("api-key-") and "api-key-file".startswith(name)
+
+
 def mask_options(argv: list[str], *, client: bool, minimal: bool) -> None:
     if not isinstance(argv, list):
         raise ValueError
@@ -66,7 +71,7 @@ def mask_options(argv: list[str], *, client: bool, minimal: bool) -> None:
             private = any(name.startswith(option) for name in PRIVATE_OPTIONS)
         else:
             secret = False
-            private = option.replace("_", "-") == "--api-key-file"
+            private = option.startswith("--") and key_file_option(option[2:])
         if secret or (private and not minimal):
             replacement = "***" if secret else "[redacted]"
             if separator:
@@ -85,8 +90,8 @@ def mask_identifiers(results: dict, serving: dict) -> set[str]:
             diagnostics[key] = "[redacted]"
 
     options = serving.get("options") or {}
-    for key in ("api-key-file", "api_key_file"):
-        if key in options:
+    for key in options:
+        if key_file_option(key):
             options[key] = "[redacted]"
 
     # Replace the deepest directory first so a shared parent cannot hide

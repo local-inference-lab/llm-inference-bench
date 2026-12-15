@@ -82,7 +82,12 @@ def filter_environment(items) -> dict:
 
 def secret_option(name: str) -> bool:
     """A serving option (without the leading dashes) whose value is a credential."""
-    return bool(SECRET_OPTION.search(name.replace("_", "-")))
+    name = name.replace("_", "-").lower()
+    # A recorded serving command can contain an argparse prefix (e.g. --api-k).
+    # Avoid matching unrelated options such as --api-server-count or --hf-config-path.
+    if len(name) >= 3 and ("api-key".startswith(name) or "hf-token".startswith(name)):
+        return True
+    return bool(SECRET_OPTION.search(name))
 
 
 def redact_argv(argv: list[str]) -> list[str]:

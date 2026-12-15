@@ -223,3 +223,24 @@ def test_invalid_upload_never_falls_back_to_original(tmp_path, monkeypatch, data
     assert standard.main(["upload", str(source), "--token", "placeholder"]) == standard.EXIT_UPLOAD
     with pytest.raises(SystemExit):
         standard.main(["upload", str(source), "--redact", "none"])
+
+
+@pytest.mark.parametrize("option", ["--api-k", "--api_ke", "--hf-tok", "--hf_t"])
+def test_abbreviated_server_credentials(option):
+    argv = ["vllm", "serve", "org/M", option, "example-value", "--max-num-batched-tokens", "8192",
+            option + "=example-value", "--api-server-count", "2"]
+    report = {"server": {"argv": argv, "options": server.parse_serve_args(argv)["options"]}}
+    redact.redact(report, "minimal")
+    assert "example-value" not in json.dumps(report)
+    assert report["server"]["options"]["max-num-batched-tokens"] == "8192"
+    assert report["server"]["options"]["api-server-count"] == "2"
+
+
+@pytest.mark.parametrize("option", ["--api-key-f", "--api_key_fi"])
+def test_abbreviated_server_key_file(option):
+    argv = ["flare", "run", "org/M", option, "/private/key", option + "=/private/key"]
+    report = {"server": {"argv": argv, "options": server.parse_serve_args(argv, command="run")["options"]}}
+    redact.redact(report, "minimal")
+    assert "/private/key" in json.dumps(report)
+    redact.redact(report)
+    assert "/private/key" not in json.dumps(report)
