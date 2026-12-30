@@ -515,9 +515,26 @@ def parse_log(text: str) -> dict:
     detail = lambda name: (steps.get(name) or {}).get("detail") or ""  # noqa: E731
     if re.match(r"^[\w.-]+/[\w.-]+$", detail("Read model configuration")):
         result["model"] = detail("Read model configuration")
-    match = re.match(r"^(\d+) ranks?", detail("Prepare model"))
-    if match:
-        result["ranks"] = int(match.group(1))
+    gpu_detail = ""
+    for line in block:
+        match = STEP.match(line.strip())
+        if match and match.group(1) != "PENDING" and match.group(2) in ("Initialize GPU", "Initialize GPUs"):
+            gpu_detail = match.group(3) or ""
+    gpus = re.findall(r"GPU (\d+) · (SM\d+)", gpu_detail)
+    if gpus:
+        result["gpus"] = [{"ordinal": int(ordinal), "architecture": arch} for ordinal, arch in gpus]
+    local_match = re.match(r"^(\d+) ranks?", detail("Prepare model"))
+    peer_match = re.match(r"^(\d+) peer ranks?$", detail("Wait for tensor-parallel hosts"))
+    local_ranks = int(local_match.group(1)) if local_match else None
+    peer_ranks = int(peer_match.group(1)) if peer_match else 0
+    if peer_ranks > 0:
+        result["peer_ranks"] = peer_ranks
+        local = local_ranks if (local_ranks is not None and local_ranks > 0) else (len(gpus) or None)
+        if local is not None:
+            result["local_ranks"] = local
+            result["ranks"] = local + peer_ranks
+    elif local_ranks is not None:
+        result["ranks"] = local_ranks
     match = re.search(r"concurrency (\d+)", detail("Prepare execution"))
     if match:
         result["concurrency"] = int(match.group(1))
@@ -527,9 +544,6 @@ def parse_log(text: str) -> dict:
     match = re.search(r"(\d+) tokens/request", detail("Start server"))
     if match:
         result["tokens_per_request"] = int(match.group(1))
-    gpus = re.findall(r"GPU (\d+) · (SM\d+)", detail("Initialize GPUs"))
-    if gpus:
-        result["gpus"] = [{"ordinal": int(ordinal), "architecture": arch} for ordinal, arch in gpus]
     collectives = parse_collectives(block)
     if collectives:
         result["collectives"] = collectives
@@ -878,6 +892,32 @@ def collective_summary(collectives: dict | None) -> str:
     return f"device {devices[0]['device']}: {total} groups · " + " · ".join(parts)
 
 
+def flare_rank(options: dict) -> int:
+    """Node rank from ``--rank`` (0 when absent, invalid, or negative)."""
+    raw = options.get("rank")
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        return 0
+    if isinstance(raw, str) and not raw.isascii():
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        return 0
+    return value if value >= 0 else 0
+
+
+def flare_nodes(options: dict, log: dict) -> dict | None:
+    """The machines of a multi-host Flare server, matching ``server.serve_nodes``."""
+    peer_ranks = log.get("peer_ranks")
+    local_ranks = log.get("local_ranks")
+    if (isinstance(peer_ranks, int) and not isinstance(peer_ranks, bool) and peer_ranks > 0
+            and isinstance(local_ranks, int) and not isinstance(local_ranks, bool) and local_ranks > 0
+            and peer_ranks % local_ranks == 0):
+        rank = flare_rank(options)
+        return {"nnodes": 1 + peer_ranks // local_ranks, "node_rank": rank, "headless": rank != 0}
+    return None
+
+
 def describe(state: dict, base_url: str, *, docker: Docker | None, container_name: str | None = None,
              log_file: str | None = None, devices: list[dict] | None = None, proc_root: str = "/proc") -> dict:
     """The container or process, build, package, startup log and GPUs of a Flare server.
@@ -926,20 +966,30 @@ def describe(state: dict, base_url: str, *, docker: Docker | None, container_nam
     api = state.get("flare") or {}
     concurrency = api.get("max_concurrency") or log.get("concurrency")
     flag = options.get("max-concurrency")
-    ranks = log.get("ranks")
+    multihost = bool(options.get("rendezvous"))
+    peer_ranks = log.get("peer_ranks") or 0
+    local_ranks = log.get("local_ranks") or log.get("ranks")
+    total_ranks = None if (multihost and not peer_ranks) else log.get("ranks")
     gpu_flag = [g for g in str(options.get("gpus") or "").split(",") if g.strip().isdigit()]
     limits = {
         "port": url_port(base_url)[1],
         "max_num_seqs": concurrency or None,
         "max_num_seqs_source": "flare_argv" if isinstance(flag, str) and flag.isdigit() else "flare_package",
         "max_model_len_arg": None,
-        "tensor_parallel_size": ranks or len(gpu_flag) or None,
+        "tensor_parallel_size": total_ranks if (multihost or peer_ranks) else (total_ranks or len(gpu_flag) or None),
         "served_model_name": options.get("served-model-name") if isinstance(options.get("served-model-name"), str) else None,
     }
     devices = nvml_devices() if devices is None else devices
-    gpus, gpu_source = server_gpus(pid, container, options, ranks, devices)
-    if limits["tensor_parallel_size"] is None and gpus:
+    gpus, gpu_source = server_gpus(pid, container, options, local_ranks, devices)
+    if limits["tensor_parallel_size"] is None and gpus and not (multihost or peer_ranks):
         limits["tensor_parallel_size"] = len(gpus)
+    nodes = flare_nodes(options, log)
+    if multihost and not peer_ranks:
+        notes.append(
+            "--rendezvous is set without a startup log; pass --server-log so cluster node count and peer ranks are recorded"
+            if log_source is None else
+            "--rendezvous is set, but the startup log did not report peer ranks; cluster node count is unknown"
+        )
     if container:
         environment = server.filter_environment((container.get("Config") or {}).get("Env") or [])
     else:
@@ -965,8 +1015,8 @@ def describe(state: dict, base_url: str, *, docker: Docker | None, container_nam
         } if container else None,
         "package": package,
         "gpus": {"source": gpu_source, "count": len(gpus) if gpus else None},
-        "startup": {k: log[k] for k in ("steps", "started", "earlier_starts", "ranks", "concurrency", "kv_tokens",
-                                       "tokens_per_request", "gpus", "model") if k in log},
+        "startup": {k: log[k] for k in ("steps", "started", "earlier_starts", "ranks", "local_ranks", "peer_ranks",
+                                       "concurrency", "kv_tokens", "tokens_per_request", "gpus", "model") if k in log},
         "collectives": {**collectives, "profiles": decoded_profiles(collectives),
                         "encoding": "b12x joint PCIe profile: transport mode << 16 | active CTAs; all-reduce and "
                                     "all-gather number their modes independently"}
@@ -979,7 +1029,7 @@ def describe(state: dict, base_url: str, *, docker: Docker | None, container_nam
         flare["container"] = {k: v for k, v in flare["container"].items() if v is not None}
     server_block = {"pid": pid, "argv": server.redact_argv(argv), "environment": environment,
                     "model": serve.get("model"), "options": server.redact_options(options), "limits": limits,
-                    "api": state, "url": base_url}
+                    "api": state, "url": base_url, **({"nodes": nodes} if nodes else {})}
     return {"flare": flare, "server": server_block, "image": image, "integrity": code, "gpus": gpus,
             "gpu_indices": [d["index"] for d in devices if gpus and d["uuid"] in gpus],
             "notes": notes, "container_name": (container or {}).get("Name", "").lstrip("/") or None}

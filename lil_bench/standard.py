@@ -660,9 +660,45 @@ def unanswered(out: Output, base_url: str, error: Exception, key_source: str | N
     return EXIT_SERVER
 
 
+def _flare_worker_error(out: Output, args, docker, target: dict) -> int | None:
+    if args.url:
+        return None
+    container = None
+    if target["container"] and docker:
+        try:
+            container = docker.inspect(target["container"])
+        except flare.DockerError:
+            container = None
+    if container:
+        argv = [container.get("Path") or "", *(container.get("Args") or [])]
+    else:
+        process = flare.find_process(target["url"] or None)
+        argv = (process or {}).get("argv") or []
+    options = flare.run_options(argv)["options"] if argv else {}
+    rank = flare.flare_rank(options)
+    if rank == 0:
+        return None
+    log: dict = {}
+    if args.server_log:
+        try:
+            log = flare.parse_log(Path(args.server_log).read_text(errors="replace"))
+        except OSError:
+            log = {}
+    nodes = flare.flare_nodes(options, log)
+    nnodes = nodes["nnodes"] if nodes else None
+    out.error_panel("This machine runs a worker rank without an API", [
+        f"The server spans {nnodes} machines; this one is node rank {rank}." if nnodes
+        else f"This machine runs Flare worker rank {rank}.",
+        "Run lil-bench on node rank 0, which serves the API.",
+    ])
+    return EXIT_SERVER
+
+
 def prepare_flare(out: Output, args, docker, target: dict, api_key: str | None = None,
                   key_source: str | None = None):
     """The API state and description of a Flare server, or an exit code after an error panel."""
+    if code := _flare_worker_error(out, args, docker, target):
+        return code
     base_url = target["url"]
     if not base_url:
         out.error_panel("The Flare container publishes no HTTP port", [
@@ -690,6 +726,9 @@ def print_flare(out: Output, described: dict, state: dict, kv_tokens: int) -> No
     source = "--max-concurrency" if limits.get("max_num_seqs_source") == "flare_argv" else "package"
     out.ok(f"model {state.get('model_id')} · max_model_len {state.get('max_model_len')} · "
            f"max concurrency {limits.get('max_num_seqs')} ({source}) · KV {kv_tokens:,} tokens")
+    nodes = described["server"].get("nodes")
+    if nodes:
+        out.ok(f"one tensor-parallel group across {nodes['nnodes']} machines; this is node rank {nodes['node_rank']}")
     image = block.get("image") or {}
     if image.get("reference"):
         digest = image.get("digest") or next((d.split("@", 1)[1] for d in image.get("repo_digests") or []), None)
