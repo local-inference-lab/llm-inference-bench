@@ -666,3 +666,240 @@ def test_server_recorder_samples_flare_counters(tmp_path):
     assert series["metrics"]["flare_generated_tokens_total"] == [10.0]
     assert "vllm:generation_tokens_total" not in series["metrics"]
     assert series["fields"]["metrics"].startswith("Flare Prometheus")
+
+
+# ---------------------------------------------------------------------------
+# Multi-host RoCE ranks and nodes
+# ---------------------------------------------------------------------------
+
+def multihost_log(peer_ranks: int, local_ranks: int = 1, gpu_line: str = "Initialize GPU.  GPU 0 · SM121") -> str:
+    rank_word = "rank" if local_ranks == 1 else "ranks"
+    return (
+        f"[    OK    ] Wait for tensor-parallel hosts.  {peer_ranks} peer ranks  0.1s\n"
+        "[    OK    ] Distribute rank cores over CX7.  all rank cores verified  114.3s\n"
+        f"[    OK    ] Prepare model.  {local_ranks} {rank_word}  0.0s\n"
+        f"[    OK    ] {gpu_line}  0.8s\n"
+        "[    OK    ] Prepare execution.  concurrency 32  2.0s\n"
+        "[    OK    ] Allocate cache.  15.0 GiB · 1638400 KV tokens  0.9s\n"
+        "[    OK    ] Connect RoCE transport.  2 rails per peer  0.3s\n"
+        "[    OK    ] Start server.  http://0.0.0.0:8051 · 1048576 tokens/request  1.3s\n"
+    )
+
+
+def test_parse_log_singular_gpu_and_multihost_ranks():
+    log = flare.parse_log(multihost_log(peer_ranks=1, local_ranks=1))
+    assert log["ranks"] == 2 and log["local_ranks"] == 1 and log["peer_ranks"] == 1
+    assert log["gpus"] == [{"ordinal": 0, "architecture": "SM121"}]
+    assert "Wait for tensor-parallel hosts." in log["text"]
+    assert "Distribute rank cores over CX7." in log["text"]
+    assert "Connect RoCE transport." in log["text"]
+    # Single-host log keeps identical keys without local_ranks or peer_ranks.
+    single = flare.parse_log(STARTUP)
+    assert single["ranks"] == 2 and "local_ranks" not in single and "peer_ranks" not in single
+
+
+@pytest.mark.parametrize("peer_ranks, local_ranks, gpu_line, expected_ranks, expected_nnodes", [
+    (1, 1, "Initialize GPU.  GPU 0 · SM121", 2, 2),
+    (3, 1, "Initialize GPU.  GPU 0 · SM121", 4, 4),
+    (2, 2, "Initialize GPUs.  GPU 0 · SM120 / GPU 1 · SM120", 4, 2),
+])
+def test_describe_multihost_roce_topologies(tmp_path, monkeypatch, peer_ranks, local_ranks, gpu_line,
+                                            expected_ranks, expected_nnodes):
+    log_path = tmp_path / "flare.log"
+    log_path.write_text(multihost_log(peer_ranks, local_ranks, gpu_line))
+    argv = ["flare", "run", "/models/model.safetensors", "--port", "8051",
+            "--rank", "0", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv})
+    described = flare.describe({"flare": {"max_concurrency": 32}}, "http://127.0.0.1:8051",
+                               docker=None, log_file=str(log_path), devices=DEVICES[:2])
+    assert described["server"]["limits"]["tensor_parallel_size"] == expected_ranks
+    assert described["server"]["nodes"] == {"nnodes": expected_nnodes, "node_rank": 0, "headless": False}
+    startup = described["flare"]["startup"]
+    assert startup["ranks"] == expected_ranks
+    assert startup["local_ranks"] == local_ranks and startup["peer_ranks"] == peer_ranks
+    assert not any("--rendezvous" in note for note in described["notes"])
+
+
+def test_multihost_does_not_overslice_local_gpus_without_gpus_flag(tmp_path, monkeypatch):
+    log_path = tmp_path / "flare.log"
+    log_path.write_text(multihost_log(peer_ranks=1, local_ranks=1))
+    argv = ["flare", "run", "/models/model.safetensors", "--port", "8051",
+            "--rank", "0", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv})
+    two_visible = [{"index": 0, "uuid": "GPU-a", "pids": set()}, {"index": 1, "uuid": "GPU-b", "pids": set()}]
+    described = flare.describe({"flare": {}}, "http://127.0.0.1:8051",
+                               docker=None, log_file=str(log_path), devices=two_visible)
+    assert described["gpus"] == ["GPU-a"] and described["gpu_indices"] == [0]
+    assert described["server"]["limits"]["tensor_parallel_size"] == 2
+
+
+def test_rendezvous_without_server_log_leaves_tp_unknown_and_adds_note(monkeypatch):
+    argv_r0 = ["flare", "run", "/models/model.safetensors", "--port", "8051", "--gpus", "0",
+               "--rank=0", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv_r0})
+    described = flare.describe({"flare": {}}, "http://127.0.0.1:8051", docker=None, devices=DEVICES[:1])
+    assert "nodes" not in described["server"]
+    assert described["server"]["limits"]["tensor_parallel_size"] is None
+    assert any("--rendezvous is set without a startup log; pass --server-log" in note for note in described["notes"])
+
+
+def test_rendezvous_with_peerless_server_log_leaves_tp_unknown_and_notes_missing_peers(tmp_path, monkeypatch):
+    log_path = tmp_path / "peerless.log"
+    log_path.write_text(
+        "[    OK    ] Prepare model.  1 rank  0.0s\n"
+        "[    OK    ] Initialize GPU.  GPU 0 · SM121  0.8s\n"
+        "[    OK    ] Start server.  http://0.0.0.0:8051  1.3s\n"
+    )
+    argv_r0 = ["flare", "run", "/models/model.safetensors", "--port", "8051",
+               "--rank", "0", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv_r0})
+    described = flare.describe({"flare": {}}, "http://127.0.0.1:8051",
+                               docker=None, log_file=str(log_path), devices=DEVICES[:1])
+    assert "nodes" not in described["server"]
+    assert described["server"]["limits"]["tensor_parallel_size"] is None
+    assert any("startup log did not report peer ranks" in note for note in described["notes"])
+    assert not any("pass --server-log" in note for note in described["notes"])
+
+
+def test_empty_rendezvous_flag_is_not_treated_as_multihost(monkeypatch):
+    argv = ["flare", "run", "/models/model.safetensors", "--port", "8051", "--gpus", "0", "--rendezvous="]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv})
+    described = flare.describe({"flare": {}}, "http://127.0.0.1:8051", docker=None, devices=DEVICES[:1])
+    assert described["server"]["limits"]["tensor_parallel_size"] == 1
+    assert "nodes" not in described["server"]
+    assert not any("--rendezvous" in note for note in described["notes"])
+
+
+@pytest.mark.parametrize("local_ranks, peer_ranks", [(4, 2), (2, 3)])
+def test_asymmetric_non_divisible_multihost_omits_nodes(tmp_path, monkeypatch, local_ranks, peer_ranks):
+    assert flare.flare_nodes({"rank": "0"}, {"local_ranks": local_ranks, "peer_ranks": peer_ranks}) is None
+    log_path = tmp_path / "asym.log"
+    gpu_entries = " / ".join(f"GPU {i} · SM120" for i in range(local_ranks))
+    log_path.write_text(multihost_log(peer_ranks, local_ranks, f"Initialize GPUs.  {gpu_entries}"))
+    argv = ["flare", "run", "/models/model.safetensors", "--port", "8051",
+            "--rank", "0", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv})
+    described = flare.describe({"flare": {}}, "http://127.0.0.1:8051",
+                               docker=None, log_file=str(log_path), devices=DEVICES)
+    assert described["server"]["limits"]["tensor_parallel_size"] == local_ranks + peer_ranks
+    assert "nodes" not in described["server"]
+
+
+def test_rank_parsing_edge_cases_and_worker_rank_without_peers_omits_nodes(monkeypatch):
+    assert flare.flare_rank({}) == 0
+    assert flare.flare_rank({"rank": True}) == 0
+    assert flare.flare_rank({"rank": "²"}) == 0
+    assert flare.flare_rank({"rank": "-1"}) == 0
+    assert flare.flare_rank({"rank": "abc"}) == 0
+    assert flare.flare_rank({"rank": "1"}) == 1
+    opts_r1 = flare.run_options(["flare", "run", "/models/m", "--rank=1", "--rendezvous", "198.18.10.1:29989"])["options"]
+    assert flare.flare_nodes(opts_r1, {}) is None
+    assert flare.flare_nodes({}, {"ranks": 2}) is None
+    # Explicit --url with local --rank 1 and no peer_ranks never emits nnodes: None into server.nodes.
+    argv_r1 = ["flare", "run", "/models/model.safetensors", "--port", "8051",
+               "--rank", "1", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv_r1})
+    described = flare.describe({"flare": {}}, "http://127.0.0.1:8051", docker=None, devices=DEVICES[:1])
+    assert "nodes" not in described["server"]
+
+
+def test_partial_multihost_logs_infer_local_ranks_only_from_gpus_never_fabricating_one(tmp_path, monkeypatch):
+    # Partial log with peer_ranks and Initialize GPUs (no Prepare model.) infers local_ranks=2, ranks=4, nnodes=2.
+    with_gpus = (
+        "[    OK    ] Wait for tensor-parallel hosts.  2 peer ranks  0.1s\n"
+        "[    OK    ] Initialize GPUs.  GPU 0 · SM120 / GPU 1 · SM120  1.0s\n"
+        "[    OK    ] Start server.  http://0.0.0.0:8051  1.3s\n"
+    )
+    parsed = flare.parse_log(with_gpus)
+    assert parsed["peer_ranks"] == 2 and parsed["local_ranks"] == 2 and parsed["ranks"] == 4
+    assert flare.flare_nodes({"rank": "0"}, parsed) == {"nnodes": 2, "node_rank": 0, "headless": False}
+    # Prepare model. reporting 0 ranks also falls back to len(gpus) rather than fabricating 1.
+    zero_ranks = "[    OK    ] Prepare model.  0 ranks  0.0s\n" + with_gpus
+    assert flare.parse_log(zero_ranks)["local_ranks"] == 2
+    # Partial log with 2 peer ranks and neither Prepare model. nor Initialize GPU(s). omits local_ranks, ranks, nodes.
+    without_local = (
+        "[    OK    ] Wait for tensor-parallel hosts.  2 peer ranks  0.1s\n"
+        "[    OK    ] Start server.  http://0.0.0.0:8051  1.3s\n"
+    )
+    parsed_no_local = flare.parse_log(without_local)
+    assert parsed_no_local["peer_ranks"] == 2
+    assert "local_ranks" not in parsed_no_local and "ranks" not in parsed_no_local
+    assert flare.flare_nodes({"rank": "0"}, parsed_no_local) is None
+    log_path = tmp_path / "no_local.log"
+    log_path.write_text(without_local)
+    argv = ["flare", "run", "/models/model.safetensors", "--port", "8051", "--gpus", "0",
+            "--rank", "0", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv})
+    described = flare.describe({"flare": {}}, "http://127.0.0.1:8051",
+                               docker=None, log_file=str(log_path), devices=DEVICES[:1])
+    assert described["server"]["limits"]["tensor_parallel_size"] is None
+    assert "nodes" not in described["server"]
+
+
+def test_failed_start_plural_gpu_does_not_shadow_newer_singular_gpu():
+    log_text = (
+        "[    OK    ] Initialize GPUs.  GPU 0 · SM120 / GPU 1 · SM120  1.1s\n"
+        "[  FAILED  ] Load weights.  out of memory  2.0s\n"
+        "[    OK    ] Initialize GPU.  GPU 0 · SM121  0.8s\n"
+        "[    OK    ] Start server.  http://0.0.0.0:8051  1.3s\n"
+    )
+    assert flare.parse_log(log_text)["gpus"] == [{"ordinal": 0, "architecture": "SM121"}]
+
+
+def test_single_host_describe_omits_nodes_and_peer_ranks(tmp_path):
+    package_dir(tmp_path)
+    described = flare.describe({"flare": {"max_concurrency": 8}}, "http://127.0.0.1:5092",
+                               docker=FakeDocker([container_doc(tmp_path)]), devices=DEVICES)
+    assert "nodes" not in described["server"]
+    assert "local_ranks" not in described["flare"]["startup"]
+    assert "peer_ranks" not in described["flare"]["startup"]
+
+
+def test_print_flare_shows_multihost_nodes(tmp_path, monkeypatch):
+    lines = []
+
+    class Capture(standard.Output):
+        def line(self, text="", code=""):
+            lines.append(text)
+
+    log_path = tmp_path / "flare.log"
+    log_path.write_text(multihost_log(peer_ranks=1, local_ranks=1))
+    argv = ["flare", "run", "/models/model.safetensors", "--port", "8051",
+            "--rank", "0", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 4242, "argv": argv})
+    state = {"model_id": "Example-Model", "max_model_len": 1048576, "flare": {"max_concurrency": 32}}
+    described = flare.describe(state, "http://127.0.0.1:8051", docker=None, log_file=str(log_path), devices=DEVICES[:1])
+    standard.print_flare(Capture(), described, state, 1638400)
+    assert any("one tensor-parallel group across 2 machines; this is node rank 0" in line for line in lines)
+
+
+def test_flare_worker_rank_is_refused_before_server_state(monkeypatch, capsys, tmp_path):
+    argv = ["flare", "run", "/models/model.safetensors", "--port", "8051",
+            "--rank", "1", "--rendezvous", "198.18.10.1:29989"]
+    monkeypatch.setattr(flare.Docker, "open", classmethod(lambda cls: None))
+    monkeypatch.setattr(server, "find_server", lambda: None)
+    monkeypatch.setattr(flare, "find_processes", lambda url, proc_root="/proc": [{"pid": 1, "argv": argv}])
+    monkeypatch.setattr(flare, "find_process", lambda url, proc_root="/proc": {"pid": 1, "argv": argv})
+    monkeypatch.setattr(server, "server_state", lambda url, api_key=None: pytest.fail("must refuse worker before probing /v1/models"))
+    # Without --server-log: refuses immediately before server_state() without probing /v1/models.
+    code, out = run_main(["run", "--no-upload"], monkeypatch, capsys)
+    assert code == standard.EXIT_SERVER
+    assert "This machine runs a worker rank without an API" in out
+    assert "This machine runs Flare worker rank 1." in out
+    assert "Run lil-bench on node rank 0, which serves the API." in out
+    # With --server-log: also refuses before server_state() and populates exact nnodes from the log.
+    log_path = tmp_path / "flare.log"
+    log_path.write_text(multihost_log(peer_ranks=1, local_ranks=1))
+    code, out = run_main(["run", "--no-upload", "--server-log", str(log_path)], monkeypatch, capsys)
+    assert code == standard.EXIT_SERVER
+    assert "The server spans 2 machines; this one is node rank 1." in out
+    assert "Run lil-bench on node rank 0, which serves the API." in out
+    # Worker container with no published HTTP port is also refused as a worker rank rather than "publishes no HTTP port".
+    worker_container = container_doc(
+        tmp_path, Id="w" * 64, Name="/flare-worker", HostConfig={"NetworkMode": "bridge"},
+        Args=["run", "/models/model.safetensors", "--rank", "1", "--rendezvous", "198.18.10.1:29989"],
+        NetworkSettings={"Ports": {}},
+    )
+    monkeypatch.setattr(flare.Docker, "open", classmethod(lambda cls: FakeDocker([worker_container])))
+    code, out = run_main(["run", "--no-upload"], monkeypatch, capsys)
+    assert code == standard.EXIT_SERVER and "This machine runs Flare worker rank 1." in out
